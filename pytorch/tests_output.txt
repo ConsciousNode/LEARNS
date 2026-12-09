@@ -1,0 +1,7 @@
+PASS test_equivalence_single_call: 8.881784197001252e-15
+PASS test_equivalence_ternary: 3.9968028886505635e-15
+PASS test_control_detects_change: 0.00015010965008332988
+PASS test_gradients_match: (3.157196726277789e-16, 0.0)
+PASS test_state_carry_consistency: (0.0, 3.6637359812630166e-15)
+PASS test_v0017_generation_mismatch: 3.2414223426069984
+PASS test_initial_loss_near_ln_v: (7.426, 6.931)

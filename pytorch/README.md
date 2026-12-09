@@ -1,0 +1,71 @@
+# LEARNS on GPU: PyTorch notebooks for Colab and Kaggle
+
+The browser lab at the root of this repo is where LEARNS's ideas get tested. This folder trains them at scale, on free
+Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpus is embedded).
+
+| File | What |
+|---|---|
+| `LEARNS_v0.0018.ipynb` | **Current notebook.** Runs unchanged on Colab (CPU / T4 / A100) and Kaggle (2× T4 / P100). |
+| `learns18.py` | The module the notebook writes and launches: model, data prep, autotune, DDP pre-training, clean SFT, chat. |
+| `tests_learns18.py` | Tests (`python3 tests_learns18.py`); output in `tests_output.txt`. |
+| `ref_v0017.py` | v0.0017's model, copied verbatim from the Kaggle notebook, as the equivalence reference. |
+| `bench_cpu.py` | v0.0017 vs v0.0018 speed on CPU. |
+| `build_nb.py`, `cnsw_cell.py` | Rebuild the notebook from the module (`python3 build_nb.py`). |
+| `v0.0017/` | The two v0.0017 notebooks exactly as run, outputs included: Colab CPU (10.56M params, test BPB 3.0622) and Kaggle 2× T4 (125.66M params, resumed run, test BPB 3.4600). The baseline. |
+
+## What v0.0017's runs showed
+- **Data-starved:** one Kaggle run is about 3,072 tokens per step × 2,000 steps ≈ 6.1M tokens, against roughly 2.5B
+  for a 126M model at 20 tokens per parameter (about 400× short). The CPU run is about 330× short. That's why the 10M model
+  beat the 126M one (3.06 vs 3.46 bits per byte), and why chat output is English-shaped noise.
+- **60% of the 126M were vocabulary:** embedding plus two untied 32,768-way output heads = 75.5M; the LEARNS blocks were 47.2M.
+- **The recurrence never trained long memory:** state reset every batch with 64-token sequences, while evaluation
+  carried state across about 2,000 tokens.
+- **Chat generated every token with the suffix window reset:** one token per call restarts the window, so generation
+  saw `sfx = 0` while training never did. Measured: 3.2 logits between a full pass and token-by-token
+  (`test_v0017_generation_mismatch`).
+- **Dead weights:** with `inner_fp=1`, `K` starts at zero, so half of each `W_A` always multiplies zeros (4.7M
+  parameters with exactly zero gradient, confirmed in `test_gradients_match`).
+- **Hardware use:** bf16 on T4s (no bf16 tensor cores; emulated), `DataParallel` running a per-token Python loop in
+  threads under one GIL, tokenization on the training path, optimizer state not saved across sessions.
+- **Tokenizer:** BPE trained without the 256-byte initial alphabet, so unseen bytes were dropped (the lossless check
+  used plain ASCII). The Kaggle notebook also retrained the tokenizer on every run while resuming old weights.
+- **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
+  outputs whose terms forbid it.
+
+## What v0.0018 changes
+- **Same LEARNS cell, faster form.** Everything that depends only on the input tokens (suffix window, the `a` path, the
+  B-gate, the embedding part of the program input) is computed for the whole chunk at once, and the per-token loop runs
+  fused matmuls. **Proven equal to v0.0017** with the same weights: logits within 9e-15 (float64), also in ternary mode,
+  and gradients within 3e-16. A 0.001 change to one weight is caught (positive control).
+- Dead half of `W_A` removed (same function). In ternary mode, `W_B` and `W_px` are quantized as whole matrices, as in
+  v0.0017; `W_A`'s scale now comes from its live weights only (a documented change).
+- **Suffix window carried in the state:** one pass, chunks, or single tokens give identical results.
+- **One tied output head** with 1/√D logit scale (initial loss ≈ ln V; without the scale it started near 4× that).
+- **Truncated BPTT with real length:** 512-token sequences in 64-token chunks with state carried.
+- **Hardware:** fp16 + GradScaler on T4/P100, bf16 only on compute capability ≥ 8; one process per GPU with `torchrun`
+  + DDP, gradient sync only on the last chunk; batch size and `torch.compile` chosen by measured tokens/s, with a cap on
+  tokens per step so a run still gets enough updates (a smoke run went from 16 to 375 steps and from 4.88 to 4.08 test
+  BPB); pre-tokenized uint16 files; exact resume (weights, optimizer, scaler, step, tokens); warmup-stable-decay schedule
+  over the planned token total, so sessions can stop anywhere; CSV log and plot.
+- **Tokenizer:** full 256-byte alphabet (lossless on accents, CJK, emoji and control bytes); `<|eos|>` between
+  documents, `<|end|>` for assistant turns.
+- **Clean SFT:** OpenAssistant oasst2 (Apache-2.0; 5,125 English threads following the best-ranked reply) and Databricks
+  Dolly-15k (CC BY-SA 3.0; 15,011 pairs), both human-written, with a manifest pinning each dataset revision and the
+  sha256 of the built file. No model-generated data.
+
+## Measured so far, and what isn't yet
+- Tests: 7/7 (`tests_output.txt`). Full notebook executed top to bottom on CPU with the `smoke` preset and real
+  Hugging Face data, 0 cell errors; 2-process DDP (gloo) with kill and resume tested.
+- **CPU speed:** v0.0018 is 0.8–1.3× v0.0017 (`bench_cpu.py`): roughly break-even. The refactor saves kernel launches,
+  which matter on GPUs, not CPUs.
+- **GPU speed: not measured yet.** Cell 5 of the notebook has an optional side-by-side (v0.0017 as it ran vs v0.0018) on
+  the actual Colab/Kaggle GPU. The architecture-independent gains (fp16 on T4, DDP across both GPUs, tuned batch, no data
+  stalls) should dominate, but until that cell has been run, that's an expectation, not a result.
+- **v0.0018 has not been trained at full scale yet.** Its BPB is not comparable to v0.0017's until it has been.
+
+## Running
+- **Kaggle:** Accelerator **GPU T4 x2**, **Internet on**. For a long run, **Save Version → Save & Run All** (headless, up to 12 h,
+  `/kaggle/working` kept). To continue, add that version's output as an input; Cell 1 finds the checkpoint.
+- **Colab:** Runtime → T4 (or CPU). The run folder lives in Google Drive, so the next session resumes.
+- Knobs in Cell 1: `SESSION_MINUTES`, `TOTAL_TOKENS`, `PRESET_OVERRIDE` (also `LEARNS_PRESET`, `LEARNS_MINUTES`,
+  `LEARNS_SFT_STEPS` environment variables).

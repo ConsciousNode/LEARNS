@@ -1,0 +1,716 @@
+# LEARNS v0.0018 — ConsciousNode SoftWorks (MIT). One module: model, data prep, autotune, DDP pre-training,
+# clean SFT, chat. Written to run unchanged on Colab (CPU / T4 / A100) and Kaggle (2x T4 / P100).
+#
+# What changed from v0.0017 (each one tested in tests_learns18.py):
+#  * Same LEARNS cell, refactored for speed: everything that depends only on the input tokens (suffix window,
+#    the "a" path, the B-gate, the embedding part of the program input) is computed for the whole chunk at once;
+#    only the true recurrence runs per token, with fused matmuls. Proven equal to v0.0017 to float64 precision.
+#  * The dead half of W_A is gone (with inner_fp=1 its input was always zero): same function, fewer weights.
+#  * The suffix window now carries across chunk boundaries and single-token generation (v0.0017 reset it every
+#    call, so chat generated every token with sfx = 0, unlike training).
+#  * One tied output head by default instead of two untied vocab heads (60% of v0.0017's params were vocab).
+#  * Truncated BPTT with real length: long sequences cut into chunks, state carried between chunks.
+#  * Mixed precision chosen by hardware: bf16 only where tensor cores support it (Ampere+), fp16 + GradScaler on
+#    T4/P100. Real multi-GPU via DDP (torchrun), not DataParallel. Batch size and torch.compile picked by measured
+#    throughput, not guesses.
+#  * Pre-tokenized uint16 token files: the GPU never waits on downloads or tokenization.
+#  * Exact resume: weights, optimizer, scaler, step, token count; time-budgeted sessions; CSV training log.
+#  * Tokenizer starts from the full 256-byte alphabet (truly lossless) and separates <|eos|> (document) from
+#    <|end|> (assistant turn).
+#  * SFT on human-written, permissively licensed data (OpenAssistant oasst2, Apache-2.0; Databricks Dolly-15k,
+#    CC BY-SA 3.0) with a provenance manifest. No model-generated data.
+import os, sys, json, math, time, random, argparse, hashlib, glob, shutil
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+VERSION = "0.0018"
+SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
+SFX_WIN = 16
+RET = 1.0 / (1.0 + math.exp(-2.2))
+
+# ----------------------------------------------------------------------------------------------- hardware
+def hw_report():
+    d = {"torch": torch.__version__, "cuda": torch.cuda.is_available(), "n_gpu": torch.cuda.device_count(),
+         "cpus": os.cpu_count()}
+    try:
+        d["ram_gb"] = round(int(open("/proc/meminfo").read().split("MemTotal:")[1].split()[0]) / 1e6, 1)
+    except Exception:
+        d["ram_gb"] = None
+    if d["cuda"]:
+        p = torch.cuda.get_device_properties(0)
+        d.update(gpu=p.name, vram_gb=round(p.total_memory / 1e9, 1), cc=list(torch.cuda.get_device_capability(0)))
+    return d
+
+def amp_dtype():
+    """bf16 only where the hardware has bf16 tensor cores (compute capability >= 8: A100, L4, H100).
+    T4 (7.5) and P100 (6.0) emulate bf16 slowly, so they get fp16 + GradScaler. CPU trains in fp32."""
+    if not torch.cuda.is_available():
+        return None
+    return torch.bfloat16 if torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16
+
+PRESETS = {  # sized for the token budget a free session can actually feed (see README cell)
+    "cpu":   dict(vocab_size=8192,  dim=256,  num_layers=6,  seq_len=256,  chunk_len=64, lr=6e-4, prep_tokens=30_000_000),
+    "t4x1":  dict(vocab_size=16384, dim=512,  num_layers=8,  seq_len=512,  chunk_len=64, lr=5e-4, prep_tokens=400_000_000),
+    "t4x2":  dict(vocab_size=16384, dim=640,  num_layers=10, seq_len=512,  chunk_len=64, lr=5e-4, prep_tokens=800_000_000),
+    "p100":  dict(vocab_size=16384, dim=512,  num_layers=8,  seq_len=512,  chunk_len=64, lr=5e-4, prep_tokens=400_000_000),
+    "a100":  dict(vocab_size=32768, dim=1024, num_layers=16, seq_len=1024, chunk_len=64, lr=4e-4, prep_tokens=3_000_000_000),
+    "smoke": dict(vocab_size=1024,  dim=64,   num_layers=2,  seq_len=128,  chunk_len=32, lr=1e-3, prep_tokens=2_000_000),
+}
+
+def pick_preset(hw):
+    if not hw["cuda"]:
+        return "cpu"
+    name, n, vram = hw["gpu"], hw["n_gpu"], hw["vram_gb"]
+    if "P100" in name:
+        return "p100"
+    if hw["cc"][0] >= 8 and vram >= 35:
+        return "a100"
+    return "t4x2" if n >= 2 else "t4x1"
+
+# ----------------------------------------------------------------------------------------------- model
+def ste_ternary(w):
+    scale = w.abs().mean() + 1e-8
+    thr = 0.5 * scale
+    q = torch.where(w > thr, torch.ones_like(w), torch.where(w < -thr, -torch.ones_like(w), torch.zeros_like(w)))
+    return w + (q * scale - w).detach()
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim, eps=1e-5):
+        super().__init__(); self.weight = nn.Parameter(torch.ones(dim)); self.eps = eps
+    def forward(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.weight
+
+def _w(out_f, in_f, fan_in):
+    # nn.Linear's default init, with the fan-in of the original (unsplit) v0.0017 matrix
+    b = 1.0 / math.sqrt(fan_in)
+    return nn.Parameter(torch.empty(out_f, in_f).uniform_(-b, b))
+
+class Block(nn.Module):
+    def __init__(self, D):
+        super().__init__()
+        self.W_A = _w(D, D, 2 * D)                                   # sfx -> a   (v0.0017 W_A[:, D:])
+        self.ln_a = nn.LayerNorm(D)
+        self.W_Bh, self.W_Br = _w(D, D, 2 * D), _w(D, D, 2 * D)      # v0.0017 W_B split [h | R_comb]
+        self.W_gA, self.W_gB = _w(D, D, D), _w(D, D, D)
+        self.W_pxh, self.W_pxk, self.W_pxe = _w(D, D, 3 * D), _w(D, D, 3 * D), _w(D, D, 3 * D)  # W_px split
+        self.W_prog = _w(D, D, D)
+        self.thetas = nn.Parameter(torch.randn(D // 2) * 0.01)
+        self.norm = RMSNorm(D)
+
+class Config:
+    def __init__(self, vocab_size=8192, dim=256, num_layers=6, head="tied", ternary_qat=False, **_):
+        self.vocab_size, self.dim, self.num_layers, self.head, self.ternary_qat = vocab_size, dim, num_layers, head, ternary_qat
+    def to_dict(self):
+        return dict(vocab_size=self.vocab_size, dim=self.dim, num_layers=self.num_layers, head=self.head,
+                    ternary_qat=self.ternary_qat, version=VERSION)
+
+def _recurrence(h, RA, RB, a, gB, ea, Rcat, Hcat, WgA, Wpxk, Wprog, cos, sin, nw, eps, recA, recB, lnA, lnB, ret: float):
+    """The true per-token recurrence for one chunk. a, gB, ea: lists (per layer) of (B, T, D). Returns per-step
+    h and mixed R stacked over T, plus the final state. Kept as a plain function so torch.compile can fuse it."""
+    B, T, D = a[0].shape
+    L = len(Hcat)
+    hs, rs = [], []
+    for t in range(T):
+        Rc = 0.5 * (RA + RB)
+        rp = (Rc @ Rcat.t()).view(B, L, 2, D)
+        KA = KB = None
+        for l in range(L):
+            hp = h @ Hcat[l].t()
+            b = torch.tanh(hp[:, :D] + rp[:, l, 0])
+            KA = torch.sigmoid(b @ WgA[l].t()) * a[l][:, t]
+            KB = gB[l][:, t] * b
+            px = torch.tanh(hp[:, D:] + (0.5 * (KA + KB)) @ Wpxk[l].t() + rp[:, l, 1] + ea[l][:, t])
+            P = px @ Wprog[l].t()
+            he, ho = h[:, 0::2], h[:, 1::2]
+            hr = torch.stack((cos[l] * he - sin[l] * ho, sin[l] * he + cos[l] * ho), dim=-1).view(B, D)
+            x = ret * hr + P
+            h = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * nw[l]
+        RA = F.layer_norm(RA + torch.cat([KA, RB], -1) @ recA.t(), (D,), lnA[0], lnA[1])
+        RB = F.layer_norm(RB + torch.cat([KB, RA], -1) @ recB.t(), (D,), lnB[0], lnB[1])
+        hs.append(h); rs.append(0.5 * (RA + RB))
+    return torch.stack(hs, 1), torch.stack(rs, 1), h, RA, RB
+
+class LEARNS(nn.Module):
+    def __init__(self, cfg: Config):
+        super().__init__()
+        self.cfg = cfg
+        V, D, L = cfg.vocab_size, cfg.dim, cfg.num_layers
+        self.embed = nn.Embedding(V, D)
+        self.W_rel = _w(D, D, D)
+        self.blocks = nn.ModuleList([Block(D) for _ in range(L)])
+        self.W_recA, self.W_crossA, self.W_recB, self.W_crossB = (_w(D, D, D) for _ in range(4))
+        self.ln_recA, self.ln_recB = nn.LayerNorm(D), nn.LayerNorm(D)
+        if cfg.head == "dual":
+            self.W_frontier, self.W_present = _w(V, D, D), _w(V, D, D)
+        else:
+            self.out_norm = RMSNorm(D)
+        self.step_fn = _recurrence
+
+    def q(self, w):
+        return ste_ternary(w) if self.cfg.ternary_qat else w
+
+    def init_state(self, B, device, dtype=torch.float32):
+        D = self.cfg.dim
+        z = torch.zeros(B, D, device=device, dtype=dtype)
+        return (z, z.clone(), z.clone(), torch.zeros(B, SFX_WIN, D, device=device, dtype=dtype), 0)
+
+    def suffix(self, emb, hist, pos):
+        """v0.0017's suffix: weighted mean of up to 16 previous embeddings, weights (n-k+1)/n^2 for the k-th
+        previous token, n = min(position, 16). v0.0018 counts position across calls (hist holds the last 16)."""
+        B, T, D = emb.shape
+        ext = torch.cat([hist.to(emb.dtype), emb], 1)                  # (B, 16+T, D)
+        g = torch.arange(T, device=emb.device) + pos                    # global position of each token
+        n = g.clamp(max=SFX_WIN).to(emb.dtype)
+        k = torch.arange(1, SFX_WIN + 1, device=emb.device).to(emb.dtype)
+        w = torch.where(k[None, :] <= n[:, None], (n[:, None] - k[None, :] + 1) / (n[:, None] ** 2).clamp(min=1), torch.zeros((), dtype=emb.dtype, device=emb.device))
+        sfx = torch.zeros_like(emb)
+        for kk in range(1, SFX_WIN + 1):
+            sfx = sfx + ext[:, SFX_WIN - kk: SFX_WIN - kk + T] * w[:, kk - 1].view(1, T, 1)
+        return sfx, ext[:, -SFX_WIN:]
+
+    def forward(self, ids, state=None, return_hidden=False):
+        B, T = ids.shape
+        D, L = self.cfg.dim, self.cfg.num_layers
+        emb = self.embed(ids)
+        if state is None:
+            state = self.init_state(B, ids.device, emb.dtype)
+        h, RA, RB, hist, pos = state
+        h, RA, RB = h.to(emb.dtype), RA.to(emb.dtype), RB.to(emb.dtype)
+        sfx, hist = self.suffix(emb, hist, pos)
+        q = self.q
+        a, gB, ea, Hcat, Rrows, WgA, Wpxk, Wprog, cos, sin, nw = [], [], [], [], [], [], [], [], [], [], []
+        Wrel = q(self.W_rel)
+        for blk in self.blocks:          # everything that depends only on the tokens: whole chunk at once
+            # Ternary QAT quantizes W_B and W_px as whole matrices (one scale each), exactly like v0.0017.
+            # W_A's scale now comes from its live half only (v0.0017's included the never-trained dead half).
+            WBh, WBr = q(torch.cat([blk.W_Bh, blk.W_Br], 1)).split(D, 1)
+            Wph, Wpk, Wpe = q(torch.cat([blk.W_pxh, blk.W_pxk, blk.W_pxe], 1)).split(D, 1)
+            al = blk.ln_a(torch.tanh(sfx @ q(blk.W_A).t()))
+            a.append(al); gB.append(torch.sigmoid(al @ q(blk.W_gB).t())); ea.append(emb @ Wpe.t())
+            Hcat.append(torch.cat([WBh, Wph], 0))
+            Rrows += [WBr, Wpe @ Wrel]                                  # W_px_e(W_rel R) folded into one matrix
+            WgA.append(q(blk.W_gA)); Wpxk.append(Wpk); Wprog.append(q(blk.W_prog))
+            cos.append(torch.cos(blk.thetas)); sin.append(torch.sin(blk.thetas)); nw.append(blk.norm.weight)
+        Rcat = torch.cat(Rrows, 0)
+        recA = torch.cat([q(self.W_recA), q(self.W_crossA)], 1)
+        recB = torch.cat([q(self.W_recB), q(self.W_crossB)], 1)
+        H, R, h, RA, RB = self.step_fn(h, RA, RB, a, gB, ea, Rcat, Hcat, WgA, Wpxk, Wprog, cos, sin, nw,
+                                       self.blocks[0].norm.eps, recA, recB, (self.ln_recA.weight, self.ln_recA.bias),
+                                       (self.ln_recB.weight, self.ln_recB.bias), RET)
+        new_state = (h, RA, RB, hist, pos + T)
+        if return_hidden:
+            return H, R, new_state
+        return self.head(H, R), new_state
+
+    def head(self, H, R):
+        if self.cfg.head == "dual":
+            return R @ self.q(self.W_frontier).t() + H @ self.q(self.W_present).t()
+        # Tied head: the embedding is N(0,1) per element (as in v0.0017), so scale by 1/sqrt(D) to start at
+        # unit-variance logits (initial loss ~ ln V instead of ~ ln V + D/2).
+        return (self.out_norm(H + R) @ self.embed.weight.t()) * (self.cfg.dim ** -0.5)
+
+def detach_state(s):
+    h, RA, RB, hist, pos = s
+    return (h.detach(), RA.detach(), RB.detach(), hist.detach(), pos)
+
+def n_params(m):
+    return sum(p.numel() for p in m.parameters())
+
+# ----------------------------------------------------------------------------------------------- tokenizer + data
+def corpus_texts(corpus_dir):
+    b = {os.path.basename(f): open(f, encoding="utf-8").read() for f in glob.glob(os.path.join(corpus_dir, "*.txt"))}
+    v4 = b["vol4_tally.txt"].split("\n\n")
+    i_val, i_test = int(len(v4) * 0.72), int(len(v4) * 0.86)   # same split as v0.0017: comparable BPB
+    train = [b["vol1_chakram.txt"], b["vol2_spiral.txt"], b["vol3_drill.txt"], "\n\n".join(v4[:i_val])]
+    val = "\n\n".join(v4[i_val:i_test])
+    test = "\n\n".join(v4[i_test:]) + "\n\n" + b["paper129_still_no_buts.txt"]
+    return train, val, test
+
+def web_stream(source, skip=0, seed=0):
+    from datasets import load_dataset
+    if source == "wiki":
+        ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True)
+    else:
+        ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+    for i, row in enumerate(ds.skip(skip)):
+        yield skip + i, row["text"]
+
+def load_tokenizer(path):
+    from tokenizers import Tokenizer
+    return Tokenizer.from_file(path)
+
+def train_tokenizer(run, vocab_size, corpus_dir, n_web_docs=4000):
+    from tokenizers import Tokenizer, models, pre_tokenizers, decoders, trainers
+    train, _, _ = corpus_texts(corpus_dir)
+    def it():
+        yield from train
+        for src in ("wiki", "fwe"):
+            for i, t in web_stream(src):
+                if i >= n_web_docs // 2:
+                    break
+                yield t
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=vocab_size, special_tokens=SPECIALS,
+                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet())   # all 256 bytes: lossless
+    tok.train_from_iterator(it(), trainer=trainer)
+    tok.save(os.path.join(run, "tokenizer.json"))
+    return tok
+
+def lossless_check(tok):
+    samples = ["Logic produces necessary conclusions.", "naïve café — ∑ 雨 🐢 \t\x01 end", "Ninety Six, SC: 15 acres."]
+    return all(tok.decode(tok.encode(s).ids) == s for s in samples)
+
+def _append(path, ids):
+    np.asarray(ids, dtype=np.uint16).tofile(open(path, "ab"))
+
+def prep(run, corpus_dir, budget, vocab_size, log=print):
+    """Tokenizer (trained once, then reused) + pre-tokenized uint16 files. Resumable and extendable: each web
+    source remembers how many documents it has consumed, so a bigger budget later just continues the stream."""
+    os.makedirs(run, exist_ok=True)
+    tp = os.path.join(run, "tokenizer.json")
+    tok = load_tokenizer(tp) if os.path.exists(tp) else train_tokenizer(run, vocab_size, corpus_dir)
+    assert tok.get_vocab_size() <= 65535, "uint16 token files need vocab <= 65535"
+    log(f"tokenizer: vocab {tok.get_vocab_size()} | lossless on unicode samples: {lossless_check(tok)}")
+    eos = tok.token_to_id("<|eos|>")
+    data = os.path.join(run, "data"); os.makedirs(data, exist_ok=True)
+    train, val, test = corpus_texts(corpus_dir)
+    if not os.path.exists(os.path.join(data, "cnsw.bin")):
+        ids = []
+        for d in train:
+            for p in d.split("\n\n"):
+                if p.strip():
+                    ids += tok.encode(p).ids + [eos]
+        _append(os.path.join(data, "cnsw.bin"), ids)
+        json.dump({"val": val, "test": test}, open(os.path.join(data, "cnsw_eval.json"), "w"))
+    prog_p = os.path.join(data, "progress.json")
+    prog = json.load(open(prog_p)) if os.path.exists(prog_p) else {"wiki": [0, 0], "fwe": [0, 0]}  # [docs, tokens]
+    for src in ("wiki", "fwe"):
+        target = budget // 2
+        docs, have = prog[src]
+        if have >= target:
+            continue
+        t0, batch = time.time(), []
+        stream = web_stream(src, skip=docs)
+        def flush():
+            nonlocal have, docs
+            enc = tok.encode_batch(batch)
+            ids = []
+            for e in enc:
+                ids += e.ids + [eos]
+            _append(os.path.join(data, f"{src}.bin"), ids)
+            have += len(ids); docs += len(batch); batch.clear()
+            prog[src] = [docs, have]; json.dump(prog, open(prog_p, "w"))
+        for _, text in stream:
+            batch.append(text)
+            if len(batch) >= 128:
+                flush()
+                log(f"  {src}: {have/1e6:.1f}M / {target/1e6:.0f}M tokens ({have/max(1e-9, time.time()-t0)/1e6:.2f}M tok/s)")
+                if have >= target:
+                    break
+        if batch and have < target:
+            flush()
+    sizes = {s: os.path.getsize(os.path.join(data, f"{s}.bin")) // 2 for s in ("cnsw", "wiki", "fwe") if os.path.exists(os.path.join(data, f"{s}.bin"))}
+    log("token files:", {k: f"{v/1e6:.1f}M" for k, v in sizes.items()})
+    return sizes
+
+class Sampler:
+    """Random windows from the token files, deterministic in (seed, rank, step): exact resume without saving RNG."""
+    def __init__(self, run, seed=0, rank=0):
+        d = os.path.join(run, "data")
+        self.mm = {s: np.memmap(os.path.join(d, f"{s}.bin"), dtype=np.uint16, mode="r")
+                   for s in ("cnsw", "wiki", "fwe") if os.path.exists(os.path.join(d, f"{s}.bin"))}
+        self.seed, self.rank = seed, rank
+    def batch(self, step, B, n, cnsw_w):
+        rng = np.random.default_rng([self.seed, self.rank, step])
+        web = [s for s in ("wiki", "fwe") if s in self.mm]
+        out = np.empty((B, n), dtype=np.int64)
+        for i in range(B):
+            src = "cnsw" if (rng.random() < cnsw_w or not web) else web[rng.integers(len(web))]
+            m = self.mm[src]
+            o = rng.integers(0, len(m) - n - 1)
+            out[i] = m[o:o + n]
+        return torch.from_numpy(out)
+
+# ----------------------------------------------------------------------------------------------- eval
+@torch.no_grad()
+def eval_bpb(model, tok, text, device, dtype, max_bytes=None, chunk=256):
+    model.eval()
+    sub = text if max_bytes is None else text.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+    ids = tok.encode(sub).ids
+    nats, state = 0.0, None
+    for i in range(0, len(ids) - 1, chunk):
+        c = ids[i:i + chunk + 1]
+        if len(c) < 2:
+            break
+        x = torch.tensor([c[:-1]], device=device); y = torch.tensor([c[1:]], device=device)
+        with torch.autocast(device_type="cuda" if device.type == "cuda" else "cpu", dtype=dtype or torch.float32, enabled=dtype is not None):
+            logits, state = model(x, state)
+        nats += F.cross_entropy(logits.float().view(-1, logits.size(-1)), y.view(-1), reduction="sum").item()
+        state = detach_state(state)
+    model.train()
+    return nats / (math.log(2) * len(sub.encode("utf-8")))
+
+# ----------------------------------------------------------------------------------------------- one TBPTT step
+def tbptt_step(model, ddp_model, x, chunk, dtype, scaler, mask=None, accumulate=False):
+    """x: (B, n+1) tokens. Cuts into chunks, carries state, backward per chunk. Under DDP the gradient all-reduce
+    happens only on the last chunk (no_sync), so multi-GPU costs one sync per step, not one per chunk."""
+    B, n1 = x.shape
+    n = n1 - 1
+    n_chunks = max(1, n // chunk)
+    state, total = None, 0.0
+    denom = (mask[:, 1:].sum().clamp(min=1).float() if mask is not None else None)
+    for ci in range(n_chunks):
+        xi = x[:, ci * chunk:(ci + 1) * chunk]; yi = x[:, ci * chunk + 1:(ci + 1) * chunk + 1]
+        last = ci == n_chunks - 1 and not accumulate
+        ctx = ddp_model.no_sync() if (hasattr(ddp_model, "no_sync") and not last) else _null()
+        with ctx:
+            with torch.autocast(device_type="cuda" if x.is_cuda else "cpu", dtype=dtype or torch.float32, enabled=dtype is not None):
+                logits, state = ddp_model(xi, state)
+                ce = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), yi.reshape(-1), reduction="none")
+                if mask is not None:
+                    mi = mask[:, ci * chunk + 1:(ci + 1) * chunk + 1].reshape(-1).float()
+                    loss = (ce * mi).sum() / denom
+                else:
+                    loss = ce.mean() / n_chunks
+            (scaler.scale(loss) if scaler is not None else loss).backward()
+        total += loss.item()
+        state = detach_state(state)
+    return total
+
+class _null:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+# ----------------------------------------------------------------------------------------------- autotune
+def autotune(run, preset, log=print, max_batch=1024, compile_try=True):
+    """Pick the per-GPU batch by measured tokens/s (stop at OOM or when doubling stops paying), then try
+    torch.compile on the recurrence and keep it only if it is measurably faster. Writes run/tune.json."""
+    cfg = Config(**preset)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dt = amp_dtype()
+    model = LEARNS(cfg).to(dev)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    scaler = torch.amp.GradScaler("cuda") if dt == torch.float16 else None
+    C = preset["chunk_len"]
+    def measure(B, steps=3):
+        x = torch.randint(0, cfg.vocab_size, (B, C + 1), device=dev)
+        for i in range(steps + 1):
+            if i == 1:
+                if dev.type == "cuda": torch.cuda.synchronize()
+                t0 = time.time()
+            opt.zero_grad(set_to_none=True)
+            tbptt_step(model, model, x, C, dt, scaler)
+            if scaler: scaler.step(opt); scaler.update()
+            else: opt.step()
+        if dev.type == "cuda": torch.cuda.synchronize()
+        return B * C * steps / (time.time() - t0)
+    best_b, best_tps, B, results = None, 0.0, 8, {}
+    while B <= max_batch:
+        try:
+            tps = measure(B)
+        except RuntimeError as e:
+            if "out of memory" in str(e).lower():
+                log(f"  batch {B}: out of memory"); torch.cuda.empty_cache(); break
+            raise
+        results[B] = round(tps)
+        log(f"  batch {B}: {tps:,.0f} tokens/s")
+        if tps > best_tps * 1.05:
+            best_b, best_tps = B, tps
+        else:
+            break
+        B *= 2
+    use_compile = False
+    if compile_try and dev.type == "cuda":
+        try:
+            model.step_fn = torch.compile(_recurrence, dynamic=False)
+            measure(best_b, steps=2)                                # warm-up compile
+            tps_c = measure(best_b)
+            log(f"  torch.compile: {tps_c:,.0f} tokens/s (eager {best_tps:,.0f})")
+            use_compile = tps_c > best_tps * 1.05
+        except Exception as e:
+            log(f"  torch.compile unavailable here ({type(e).__name__}); staying eager")
+    t = {"batch": best_b, "tokens_per_s_one_gpu": round(best_tps), "compile": use_compile, "all": results,
+         "amp": str(dt), "hw": hw_report()}
+    json.dump(t, open(os.path.join(run, "tune.json"), "w"), indent=1)
+    log(f"autotune -> batch {best_b}/GPU, compile={use_compile}, ~{best_tps:,.0f} tokens/s per GPU, amp={dt}")
+    return t
+
+# ----------------------------------------------------------------------------------------------- training
+def lr_at(tokens, total, peak, warm_frac=0.01, decay_frac=0.2, floor=0.1):
+    """Warmup-Stable-Decay over the planned token total: sessions can stop and resume anywhere."""
+    w, d0 = warm_frac * total, (1 - decay_frac) * total
+    if tokens < w:
+        return peak * max(tokens, 1) / w
+    if tokens < d0:
+        return peak
+    p = min(1.0, (tokens - d0) / max(1, total - d0))
+    return peak * (floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * p)))
+
+def save_ckpt(run, model, opt, scaler, meta):
+    from safetensors.torch import save_file
+    tmp = os.path.join(run, "ckpt.tmp"); os.makedirs(tmp, exist_ok=True)
+    save_file({k: v.detach().float().cpu().contiguous() for k, v in model.state_dict().items()}, os.path.join(tmp, "model.safetensors"))
+    torch.save({"opt": opt.state_dict(), "scaler": scaler.state_dict() if scaler else None, **meta}, os.path.join(tmp, "train_state.pt"))
+    json.dump(model.cfg.to_dict(), open(os.path.join(tmp, "config.json"), "w"), indent=1)
+    final = os.path.join(run, "ckpt")
+    if os.path.exists(final):
+        shutil.rmtree(final + ".old", ignore_errors=True); os.replace(final, final + ".old")
+    os.replace(tmp, final)
+    shutil.rmtree(final + ".old", ignore_errors=True)
+
+def load_model(run, device, which="ckpt"):
+    from safetensors.torch import load_file
+    d = os.path.join(run, which)
+    cfg = Config(**json.load(open(os.path.join(d, "config.json"))))
+    m = LEARNS(cfg)
+    m.load_state_dict(load_file(os.path.join(d, "model.safetensors")))
+    return m.to(device), cfg
+
+def train(args):
+    import torch.distributed as dist
+    ddp = int(os.environ.get("WORLD_SIZE", "1")) > 1
+    rank = int(os.environ.get("RANK", "0")); local = int(os.environ.get("LOCAL_RANK", "0")); world = int(os.environ.get("WORLD_SIZE", "1"))
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local); dev = torch.device("cuda", local)
+        torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
+    else:
+        dev = torch.device("cpu")
+    if ddp:
+        dist.init_process_group("nccl" if dev.type == "cuda" else "gloo")
+    log = (lambda *a: print(*a, flush=True)) if rank == 0 else (lambda *a: None)
+    run = args.run
+    P = json.load(open(os.path.join(run, "preset.json")))
+    T = json.load(open(os.path.join(run, "tune.json")))
+    B = args.batch or T["batch"]
+    # Throughput isn't everything: cap tokens per optimizer step (~0.25M per process) so a run still gets enough
+    # updates. Autotune measures speed; this keeps the step count sensible for the token budget.
+    B = max(8, min(B, 262144 // P["seq_len"], max(8, args.total_tokens // (P["seq_len"] * world * 400))))
+    dt = amp_dtype()
+    tok = load_tokenizer(os.path.join(run, "tokenizer.json"))
+    ev = json.load(open(os.path.join(run, "data", "cnsw_eval.json")))
+    torch.manual_seed(1234)
+    if os.path.exists(os.path.join(run, "ckpt", "model.safetensors")):
+        model, cfg = load_model(run, dev)
+        st = torch.load(os.path.join(run, "ckpt", "train_state.pt"), map_location="cpu", weights_only=False)
+        log(f"[resume] step {st['step']}, {st['tokens']/1e6:.1f}M tokens seen")
+    else:
+        cfg = Config(**P); model = LEARNS(cfg).to(dev); st = None
+        log(f"[fresh] LEARNS v{VERSION}: {n_params(model)/1e6:.2f}M params, head={cfg.head}")
+    if T.get("compile"):
+        model.step_fn = torch.compile(_recurrence, dynamic=False)
+    decay, no_decay = [], []
+    for nme, p in model.named_parameters():
+        (no_decay if (p.dim() < 2 or "embed" in nme) else decay).append(p)
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": no_decay, "weight_decay": 0.0}],
+                            lr=P["lr"], betas=(0.9, 0.95), fused=dev.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda") if dt == torch.float16 else None
+    step, tokens = 0, 0
+    if st:
+        opt.load_state_dict(st["opt"]); step, tokens = st["step"], st["tokens"]
+        if scaler and st.get("scaler"): scaler.load_state_dict(st["scaler"])
+    dmodel = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local] if dev.type == "cuda" else None) if ddp else model
+    sampler = Sampler(run, seed=args.seed, rank=rank)
+    n = P["seq_len"]; C = P["chunk_len"]
+    tok_per_step = B * n * world
+    total = args.total_tokens
+    t_start, last_ckpt, last_log, tok_log = time.time(), time.time(), time.time(), tokens
+    csv = os.path.join(run, "train_log.csv")
+    if rank == 0 and not os.path.exists(csv):
+        open(csv, "w").write("step,tokens,loss,lr,cnsw_weight,tokens_per_s,val_bpb,elapsed_s\n")
+    log(f"[train] {world} x {dev.type} | batch {B}/proc x seq {n} (chunks of {C}) = {tok_per_step:,} tokens/step | amp {dt} | compile {T.get('compile')} | target {total/1e6:.0f}M tokens, session budget {args.minutes} min")
+    stop = False
+    while tokens < total and not stop:
+        lr = lr_at(tokens, total, P["lr"])
+        cnsw_w = 0.15 if tokens < 0.8 * total else 0.35            # CNSW cooldown during the decay, as in v0.0017
+        for g in opt.param_groups: g["lr"] = lr
+        opt.zero_grad(set_to_none=True)
+        x = sampler.batch(step, B, n + 1, cnsw_w).to(dev, non_blocking=True)
+        loss = tbptt_step(model, dmodel, x, C, dt, scaler)
+        if scaler: scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if scaler: scaler.step(opt); scaler.update()
+        else: opt.step()
+        step += 1; tokens += tok_per_step
+        now = time.time()
+        if step % args.log_every == 0 or step == 1:
+            tps = (tokens - tok_log) / max(1e-9, now - last_log); last_log, tok_log = now, tokens
+            vb = ""
+            if step % args.eval_every == 0 and rank == 0:
+                vb = f"{eval_bpb(model, tok, ev['val'], dev, dt, max_bytes=16000):.4f}"
+            log(f"step {step:6d} | {tokens/1e6:8.2f}M tok | loss {loss:.4f} | lr {lr:.2e} | {tps:,.0f} tok/s{' | val bpb ' + vb if vb else ''}")
+            if rank == 0:
+                open(csv, "a").write(f"{step},{tokens},{loss:.5f},{lr:.3e},{cnsw_w},{tps:.0f},{vb},{now - t_start:.0f}\n")
+        flag = torch.tensor([1.0 if (now - t_start) / 60 > args.minutes else 0.0], device=dev)
+        if ddp: dist.all_reduce(flag)
+        stop = flag.item() > 0
+        if rank == 0 and (stop or tokens >= total or (now - last_ckpt) / 60 > args.ckpt_minutes):
+            save_ckpt(run, model, opt, scaler, {"step": step, "tokens": tokens}); last_ckpt = now
+            log(f"[ckpt] saved at step {step}")
+    if rank == 0:
+        tb = eval_bpb(model, tok, ev["test"], dev, dt)
+        log(f"[done] {tokens/1e6:.1f}M / {total/1e6:.0f}M tokens | held-out TEST BPB (Vol 4 tail + Paper 129): {tb:.4f}")
+        json.dump({"step": step, "tokens": tokens, "test_bpb": tb, "time": time.strftime("%Y-%m-%d %H:%M")},
+                  open(os.path.join(run, "last_session.json"), "w"))
+    if ddp:
+        dist.barrier(); dist.destroy_process_group()
+
+# ----------------------------------------------------------------------------------------------- clean SFT
+SFT_SOURCES = {
+    "OpenAssistant/oasst2": {"license": "Apache-2.0", "authorship": "human-written, crowd-sourced (OpenAssistant project)"},
+    "databricks/databricks-dolly-15k": {"license": "CC BY-SA 3.0", "authorship": "human-written by Databricks employees"},
+}
+
+def build_sft(run, log=print, max_turns=4):
+    """English conversations, best-ranked assistant reply at each turn (oasst2), plus Dolly instruction pairs.
+    Writes sft.jsonl and sft_manifest.json (dataset revision, licence, counts, sha256)."""
+    from datasets import load_dataset
+    out, counts = [], {}
+    ds = load_dataset("OpenAssistant/oasst2", split="train")
+    msgs = {m["message_id"]: m for m in ds if m["lang"] == "en" and not m["deleted"] and m["review_result"] is not False}
+    kids = {}
+    for m in msgs.values():
+        if m["parent_id"]:
+            kids.setdefault(m["parent_id"], []).append(m)
+    n = 0
+    for root in (m for m in msgs.values() if m["parent_id"] is None and m["role"] == "prompter"):
+        conv, cur = [], root
+        while cur is not None and len(conv) < 2 * max_turns:
+            conv.append(("user" if cur["role"] == "prompter" else "assistant", cur["text"]))
+            ch = kids.get(cur["message_id"], [])
+            if cur["role"] == "prompter":
+                ch = [c for c in ch if c["role"] == "assistant"]
+                ch.sort(key=lambda c: (c["rank"] if c["rank"] is not None else 99))
+            cur = ch[0] if ch else None
+        if conv and conv[-1][0] == "user":
+            conv = conv[:-1]
+        if len(conv) >= 2:
+            out.append({"source": "oasst2", "turns": conv}); n += 1
+    counts["OpenAssistant/oasst2"] = n
+    dl = load_dataset("databricks/databricks-dolly-15k", split="train")
+    n = 0
+    for r in dl:
+        u = r["instruction"] + (("\n\n" + r["context"]) if r["context"] else "")
+        out.append({"source": "dolly", "turns": [("user", u), ("assistant", r["response"])]}); n += 1
+    counts["databricks/databricks-dolly-15k"] = n
+    p = os.path.join(run, "sft.jsonl")
+    with open(p, "w") as f:
+        for r in out:
+            f.write(json.dumps(r) + "\n")
+    revs = {}
+    try:
+        from huggingface_hub import HfApi
+        for k in SFT_SOURCES:
+            revs[k] = HfApi().dataset_info(k).sha
+    except Exception as e:
+        revs = {"error": str(e)[:100]}
+    man = {"built": time.strftime("%Y-%m-%d %H:%M"), "sources": {k: {**v, "revision": revs.get(k), "examples": counts[k]} for k, v in SFT_SOURCES.items()},
+           "excluded": "No model-generated data. UltraChat (used in v0.0017) is generated with OpenAI models and is not used.",
+           "file": "sft.jsonl", "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest(), "examples": len(out)}
+    json.dump(man, open(os.path.join(run, "sft_manifest.json"), "w"), indent=1)
+    log(f"SFT set: {len(out)} conversations {counts} -> sft.jsonl (sha256 {man['sha256'][:12]}…)")
+    return man
+
+def encode_conv(tok, turns, n):
+    toks, mask = [], []
+    for role, text in turns:
+        pre = tok.encode("User: " if role == "user" else "LEARNS: ").ids
+        body = tok.encode(text.strip() + "\n").ids + ([tok.token_to_id("<|end|>")] + tok.encode("\n").ids if role == "assistant" else [])
+        if role == "user" and len(body) > n // 2:          # long prompts keep their end, so the reply still fits
+            body = body[-(n // 2):]
+        toks += pre + body
+        mask += [0] * len(pre) + ([1] * len(body) if role == "assistant" else [0] * len(body))
+    return toks[:n + 1], mask[:n + 1]
+
+def sft(args):
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dt = amp_dtype(); run = args.run
+    P = json.load(open(os.path.join(run, "preset.json"))); T = json.load(open(os.path.join(run, "tune.json")))
+    tok = load_tokenizer(os.path.join(run, "tokenizer.json"))
+    model, cfg = load_model(run, dev)
+    rows = [json.loads(l) for l in open(os.path.join(run, "sft.jsonl"))]
+    n, C = P["seq_len"], P["chunk_len"]
+    pad = tok.token_to_id("<|pad|>")
+    enc = [encode_conv(tok, r["turns"], n) for r in rows]
+    enc = [(t, m) for t, m in enc if sum(m[1:]) > 0 and len(t) > 8]
+    B = max(1, (args.batch or T["batch"]) // 2)
+    opt = torch.optim.AdamW(model.parameters(), lr=P["lr"] * 0.25, betas=(0.9, 0.95), weight_decay=0.05)
+    scaler = torch.amp.GradScaler("cuda") if dt == torch.float16 else None
+    sampler = Sampler(run, seed=args.seed + 7)
+    steps = args.sft_steps or max(50, 2 * len(enc) // B)
+    rng = random.Random(args.seed)
+    print(f"[sft] {len(enc)} conversations, batch {B}, {steps} steps, plus 1 pre-training row per 4 (anti-forgetting)", flush=True)
+    t0 = time.time()
+    for step in range(1, steps + 1):
+        lr = P["lr"] * 0.25 * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * step / steps)))
+        for g in opt.param_groups: g["lr"] = lr
+        xs = torch.full((B, n + 1), pad, dtype=torch.long); ms = torch.zeros((B, n + 1))
+        for i in range(B):
+            if i % 4 == 3:                                          # mix in plain text, loss on all of it
+                xs[i] = sampler.batch(step * B + i, 1, n + 1, 0.3)[0]; ms[i] = 1
+            else:
+                t, m = enc[rng.randrange(len(enc))]
+                xs[i, :len(t)] = torch.tensor(t); ms[i, :len(m)] = torch.tensor(m, dtype=torch.float)
+        opt.zero_grad(set_to_none=True)
+        loss = tbptt_step(model, model, xs.to(dev), C, dt, scaler, mask=ms.to(dev))
+        if scaler: scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if scaler: scaler.step(opt); scaler.update()
+        else: opt.step()
+        if step % 25 == 0 or step == 1:
+            print(f"sft step {step}/{steps} | loss {loss:.4f} | lr {lr:.2e} | {time.time()-t0:.0f}s", flush=True)
+    st = {"step": 0, "tokens": 0, "sft_steps": steps}
+    save_dir = os.path.join(run, "sft_ckpt"); os.makedirs(save_dir, exist_ok=True)
+    from safetensors.torch import save_file
+    save_file({k: v.detach().float().cpu().contiguous() for k, v in model.state_dict().items()}, os.path.join(save_dir, "model.safetensors"))
+    json.dump(cfg.to_dict(), open(os.path.join(save_dir, "config.json"), "w"), indent=1)
+    shutil.copy(os.path.join(run, "sft_manifest.json"), save_dir)
+    print(f"[sft] saved -> {save_dir}", flush=True)
+
+# ----------------------------------------------------------------------------------------------- chat
+@torch.no_grad()
+def chat(model, tok, prompt, state=None, temperature=0.7, top_k=40, top_p=0.9, rep_penalty=1.15, max_tokens=160):
+    model.eval()
+    dev = next(model.parameters()).device
+    ids = tok.encode(f"User: {prompt}\nLEARNS: ").ids
+    logits, state = model(torch.tensor([ids], device=dev), state)
+    end = tok.token_to_id("<|end|>"); eos = tok.token_to_id("<|eos|>")
+    out, seen = [], {}
+    cur = logits[0, -1].float()
+    for _ in range(max_tokens):
+        adj = cur.clone()
+        for t in seen:
+            adj[t] = adj[t] / rep_penalty if adj[t] > 0 else adj[t] * rep_penalty
+        probs = torch.softmax(adj / max(1e-4, temperature), -1)
+        sp, si = torch.sort(probs, descending=True)
+        sp, si = sp[:top_k], si[:top_k]
+        k = int((torch.cumsum(sp, -1) <= top_p).sum().item()) + 1
+        sp, si = sp[:k], si[:k]
+        nxt = si[torch.multinomial(sp / sp.sum(), 1)].item()
+        if nxt in (end, eos):
+            break
+        out.append(nxt); seen[nxt] = seen.get(nxt, 0) + 1
+        logits, state = model(torch.tensor([[nxt]], device=dev), state)   # state carries the suffix window too
+        cur = logits[0, -1].float()
+        if "\nUser:" in tok.decode(out[-6:]):
+            break
+    return tok.decode(out).split("\nUser:")[0].strip(), state
+
+# ----------------------------------------------------------------------------------------------- CLI
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["train", "sft"])
+    ap.add_argument("--run", required=True)
+    ap.add_argument("--total_tokens", type=int, default=0)
+    ap.add_argument("--minutes", type=float, default=60)
+    ap.add_argument("--ckpt_minutes", type=float, default=20)
+    ap.add_argument("--batch", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--log_every", type=int, default=50)
+    ap.add_argument("--eval_every", type=int, default=500)
+    ap.add_argument("--sft_steps", type=int, default=0)
+    a = ap.parse_args()
+    train(a) if a.cmd == "train" else sft(a)
