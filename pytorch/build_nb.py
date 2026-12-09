@@ -16,7 +16,8 @@ cells = [md("""# LEARNS v0.0018 — Colab / Kaggle, hardware-efficient
 
 **How to run**
 - **Kaggle:** Settings → Accelerator **GPU T4 x2**, **Internet on**. For a long run use **Save Version → Save & Run All**: it runs headless for up to 12 h and keeps `/kaggle/working`. To continue later, add that version's output as an input to the notebook; Cell 1 picks up the checkpoint automatically.
-- **Colab:** Runtime → T4 GPU (or CPU). Checkpoints go to Google Drive, so the next session resumes where this one stopped.
+- **Colab:** Runtime → Change runtime type → T4 GPU (or CPU), then Run All. Cell 1 asks you to allow Google Drive access once per session; checkpoints go to Drive, so the next session resumes where this one stopped. Keep the tab open while it trains.
+- **Run All every session.** Finished steps (tokenizer, data, autotune) are skipped automatically, SFT waits until pre-training reaches its target, and Chat uses whichever checkpoint is newest.
 - Every session trains for `SESSION_MINUTES`, saves, and stops. Run it again to continue. The learning-rate schedule spans `TOTAL_TOKENS` across all sessions."""),
 md("## Cell 1 — Environment, hardware, run folder"),
 code("""import os, sys, json, glob, shutil, subprocess
@@ -106,11 +107,15 @@ try:
 except ImportError:
     pass
 print(open(f"{RUN}/last_session.json").read())"""),
-md("## Cell 7 — Clean chat SFT (human-written, licensed, with provenance manifest)\nRun this once pre-training has reached your token target."),
-code("""if not os.path.exists(f"{RUN}/sft.jsonl"):
-    L.build_sft(RUN)
-print(json.dumps(json.load(open(f"{RUN}/sft_manifest.json")), indent=1))
-!python learns18.py sft --run "{RUN}" --sft_steps {SFT_STEPS}"""),
+md("## Cell 7 — Clean chat SFT (human-written, licensed, with provenance manifest)\nRuns by itself once pre-training has reached the token target; before that, Run All skips it. Set `LEARNS_FORCE_SFT=1` to run it early anyway."),
+code("""_done = json.load(open(f"{RUN}/last_session.json")).get("tokens", 0) if os.path.exists(f"{RUN}/last_session.json") else 0
+if _done >= TOTAL or os.environ.get("LEARNS_FORCE_SFT") == "1":
+    if not os.path.exists(f"{RUN}/sft.jsonl"):
+        L.build_sft(RUN)
+    print(json.dumps(json.load(open(f"{RUN}/sft_manifest.json")), indent=1))
+    !python learns18.py sft --run "{RUN}" --sft_steps {SFT_STEPS}
+else:
+    print(f"Skipping SFT: pre-training at {_done/1e6:.1f}M of {TOTAL/1e6:.0f}M tokens. Run the notebook again next session to keep training.")"""),
 md("## Cell 8 — Chat (state carried across turns, suffix window included)"),
 code("""dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 which = "sft_ckpt" if os.path.exists(f"{RUN}/sft_ckpt/model.safetensors") else "ckpt"
