@@ -32,6 +32,15 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.5 (2026-12-20): critters and plants
+
+- **New pre-training source: nature.** Articles about animals, plants, fungi, ecology and pet breeds and care, filtered from **English Wikipedia** and **Simple English Wikipedia** (same CC BY-SA license). Simple English is written in plain short sentences, the register an educational tool for kids should speak in. One Simple English row is read for every two English ones.
+- **10% of the web data** (Wikipedia 40%, FineWeb-Edu 40%, code 10%). It's mostly a heavier slice of material the model would see anyway, so it adds emphasis, not repetition.
+- **The filter:** an article is kept when its opening uses at least four different nature terms (species, habitat, diet, breed, veterinary, pollination…) and it's long enough to say something (2,500 characters for English, 1,200 for Simple English). That skips the hundreds of thousands of "X is a species of moth in the family Y" stubs, so the model learns about animals rather than taxonomy boilerplate.
+- Why: the PetFinder.my hackathon entry, and LEARNS as an offline educational model on small devices. Kids love critters. For anything that teaches, pair the model with retrieval (RAG Time) so facts come from source text, and have the app remind kids to check facts with an adult.
+- Scanning Wikipedia for these articles takes a while on the first prep; `LEARNS_PREP_ONLY=1` in a CPU session keeps that off the GPU clock.
+- Tests: 13/13 plus the two-process ZeRO check (new: the filter keeps a fox, an oak and a beagle and drops a species stub and a tax article; both new sources hold their 10% share).
+
 ## v0.0018.4 (2026-12-20): code and HTML from The Stack, kept clean
 
 - **New pre-training source: code.** HTML, CSS, JavaScript and Python from BigCode's **The Stack (dedup v1.2)**: permissively licensed code only, with developers' opt-out requests honored upstream. It makes up **10% of the web data** (Wikipedia and FineWeb-Edu 45% each). Web sources are now sampled in proportion to their size, so that 10% holds at training time too.

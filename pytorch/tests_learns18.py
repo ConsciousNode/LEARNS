@@ -236,9 +236,29 @@ def test_code_filters_and_mix():
     counts = {}
     for st in range(300):
         x = sm.batch(st, 4, 8, {})
-    share = sm.sizes["code"] / (sm.sizes["wiki"] + sm.sizes["fwe"] + sm.sizes["code"])
+    share = sm.sizes["code"] / sum(sm.sizes[k] for k in ("wiki", "fwe", "nature", "code"))
     assert 0.05 < share < 0.15, share
+    nshare = sm.sizes["nature"] / sum(sm.sizes[k] for k in ("wiki", "fwe", "nature", "code"))
+    assert 0.05 < nshare < 0.15, nshare
     return f"code share of web tokens {share:.3f}; resumed at row {seen[0]} after {first[-1]}"
+
+
+def test_nature_filter():
+    """v0.0018.5: the nature filter keeps real articles about animals, plants and pets, drops stubs and off-topic text."""
+    fox = ("The red fox is the largest of the true foxes and one of the most widely distributed members of the order "
+           "Carnivora. It is a mammal native to the Northern Hemisphere. Its diet includes rodents and other prey; it is "
+           "mostly nocturnal, and its habitat ranges from forest to city. The species has a bushy tail and red fur. ") * 10
+    oak = ("Quercus robur, the English oak, is a species of flowering plant in the beech family. It is native to most of "
+           "Europe. Its leaves are lobed, its seeds are acorns, and it supports a rich ecosystem of insects and birds. ") * 12
+    beagle = ("The Beagle is a breed of small scent hound. Its lifespan is 12 to 15 years; veterinarians note its diet "
+              "should be watched. Beagles have a white-tipped tail and short fur, and were bred for foraging hares. ") * 16
+    stub = "Agrotis xyz is a species of moth in the family Noctuidae. It is endemic to Peru. Its larva feeds on leaves."
+    tax = ("The Revenue Act of 1913 set the federal income tax. Congress debated rates, brackets and exemptions, and the "
+           "Senate passed the bill after long hearings on tariffs and revenue. ") * 15
+    keep = [N.is_nature(x) for x in (fox, oak, beagle)]
+    drop = [N.is_nature(x) for x in (stub, tax)]
+    assert all(keep) and not any(drop), (keep, drop)
+    return "keeps fox, oak, beagle; drops a species stub and a tax article"
 
 
 if __name__ == "__main__":

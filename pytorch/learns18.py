@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.4"
+VERSION = "0.0018.5"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -253,7 +253,21 @@ def cnsw_weights(tokens, total, sizes, passes=None):
         w = {k: v * cap / t for k, v in w.items()}
     return w
 
-WEB_SHARE = {"wiki": 0.45, "fwe": 0.45, "code": 0.10}   # v0.0018.4: share of the prepared web budget per source
+WEB_SHARE = {"wiki": 0.40, "fwe": 0.40, "code": 0.10, "nature": 0.10}   # share of the prepared web budget per source
+# v0.0018.5 "nature": animals, plants, fungi, ecology and pet care, filtered from English and Simple English Wikipedia
+NATURE_TERMS = ("species", "genus", "habitat", "native to", "endemic", "predator", "prey", "mammal", "bird", "reptile",
+                "amphibian", "insect", "spider", "flowering plant", "shrub", "fungus", "fungi", "mushroom", "ecosystem",
+                "wildlife", "breed", "veterinar", "plumage", "larva", "pollinat", "herbivor", "carnivor", "omnivor",
+                "nocturnal", "migrat", "conservation status", "iucn", "taxonom", "botan", "zoolog", "leaves", "seeds",
+                "fur", "feathers", "scales", "nest", "litter", "foraging", "diet", "lifespan", "tail")
+
+def is_nature(text, min_len=2500):
+    """Keeps an article if its opening (first 2,000 characters) uses at least 4 different nature terms and the
+    article is long enough to say something (skips the 'X is a species of moth in the family Y' stubs)."""
+    if len(text) < min_len:
+        return False
+    head = text[:2000].lower()
+    return sum(t in head for t in NATURE_TERMS) >= 4
 CODE_LANGS = ("html", "css", "javascript", "python")      # The Stack dedup v1.2 folders (data/<lang>)
 _EMAIL = None
 
@@ -304,6 +318,25 @@ def web_stream(source, skip=0, seed=0, provenance=None):
                                          "licenses": row.get("max_stars_repo_licenses"), "hexsha": row.get("hexsha")}) + "\n")
                 yield idx, text
         return
+    if source == "nature":
+        # Two English Wikipedia rows, then one Simple English row (plain sentences: the register a kids' tool speaks in)
+        en = iter(load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True))
+        simple = iter(load_dataset("wikimedia/wikipedia", "20231101.simple", split="train", streaming=True))
+        i, live = 0, {"en": en, "simple": simple}
+        while live:
+            for k in ("en", "en", "simple"):
+                if k not in live:
+                    continue
+                try:
+                    row = next(live[k])
+                except StopIteration:
+                    live.pop(k); continue
+                idx = i; i += 1
+                if idx < skip:
+                    continue
+                if is_nature(row["text"], 2500 if k == "en" else 1200):
+                    yield idx, row["text"]
+        return
     if source == "wiki":
         ds = load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True)
     else:
@@ -331,7 +364,7 @@ def train_tokenizer(run, vocab_size, corpus_dir, n_web_docs=4000):
     train, _, _ = corpus_texts(corpus_dir)
     def it():
         yield from train
-        srcs = ("wiki", "fwe", "code") if code_available() else ("wiki", "fwe")
+        srcs = ("wiki", "fwe", "nature", "code") if code_available() else ("wiki", "fwe", "nature")
         for src in srcs:
             n = int(n_web_docs * WEB_SHARE[src] / sum(WEB_SHARE[x] for x in srcs))
             for j, (i, t) in enumerate(web_stream(src)):
@@ -380,7 +413,7 @@ def prep(run, corpus_dir, budget, vocab_size, log=print):
                    "train": "Vols 1-3 (rest) as cnsw, all of Vol 4 as cnsw4"}, open(split_p, "w"), indent=1)
     prog_p = os.path.join(data, "progress.json")
     prog = json.load(open(prog_p)) if os.path.exists(prog_p) else {}
-    srcs = ["wiki", "fwe"] + (["code"] if code_available() else [])
+    srcs = ["wiki", "fwe", "nature"] + (["code"] if code_available() else [])
     if "code" not in srcs:
         log("[code] no HF_TOKEN for The Stack: preparing without code (wiki and FineWeb-Edu take its share)")
     for src in srcs:
@@ -409,7 +442,7 @@ def prep(run, corpus_dir, budget, vocab_size, log=print):
                     break
         if batch and have < target:
             flush()
-    sizes = {s: os.path.getsize(os.path.join(data, f"{s}.bin")) // 2 for s in ("cnsw", "cnsw4", "wiki", "fwe", "code") if os.path.exists(os.path.join(data, f"{s}.bin"))}
+    sizes = {s: os.path.getsize(os.path.join(data, f"{s}.bin")) // 2 for s in ("cnsw", "cnsw4", "wiki", "fwe", "nature", "code") if os.path.exists(os.path.join(data, f"{s}.bin"))}
     log("token files:", {k: f"{v/1e6:.1f}M" for k, v in sizes.items()})
     return sizes
 
@@ -418,13 +451,13 @@ class Sampler:
     def __init__(self, run, seed=0, rank=0):
         d = os.path.join(run, "data")
         self.mm = {s: np.memmap(os.path.join(d, f"{s}.bin"), dtype=np.uint16, mode="r")
-                   for s in ("cnsw", "cnsw4", "wiki", "fwe", "code") if os.path.exists(os.path.join(d, f"{s}.bin"))}
+                   for s in ("cnsw", "cnsw4", "wiki", "fwe", "nature", "code") if os.path.exists(os.path.join(d, f"{s}.bin"))}
         self.sizes = {s: len(m) for s, m in self.mm.items()}
         self.seed, self.rank = seed, rank
     def batch(self, step, B, n, weights):
         """weights: {"cnsw": share, "cnsw4": share}; the rest of the batch is web text, split evenly."""
         rng = np.random.default_rng([self.seed, self.rank, step])
-        web = [s for s in ("wiki", "fwe", "code") if s in self.mm]
+        web = [s for s in ("wiki", "fwe", "nature", "code") if s in self.mm]
         wp = np.array([self.sizes[s] for s in web], dtype=np.float64); wp = wp / wp.sum() if len(web) else wp  # by size
         named = [(s, w) for s, w in weights.items() if s in self.mm and w > 0]
         out = np.empty((B, n), dtype=np.int64)

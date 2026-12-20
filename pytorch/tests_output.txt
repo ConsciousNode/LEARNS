@@ -14,6 +14,7 @@ Unpacked the CNSW corpus (Vols 1-4 + Paper 129). Train: 2,632,322 B (Vol 4 whole
 
 
 
-PASS test_code_filters_and_mix: code share of web tokens 0.109; resumed at row 193 after 191
+PASS test_code_filters_and_mix: code share of web tokens 0.107; resumed at row 193 after 191
+PASS test_nature_filter: keeps fox, oak, beagle; drops a species stub and a tax article
 ZeRO vs plain AdamW weights: 7.15e-07 | optimizer state: 3.73e-09 | control (lr x2): 6.40e-02
 PASS
