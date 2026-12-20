@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018"
+VERSION = "0.0018.1"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -100,7 +100,7 @@ class Block(nn.Module):
         self.norm = RMSNorm(D)
 
 class Config:
-    def __init__(self, vocab_size=8192, dim=256, num_layers=6, head="tied", ternary_qat=False, **_):
+    def __init__(self, vocab_size=8192, dim=256, num_layers=6, head="tied", ternary_qat=True, **_):
         self.vocab_size, self.dim, self.num_layers, self.head, self.ternary_qat = vocab_size, dim, num_layers, head, ternary_qat
     def to_dict(self):
         return dict(vocab_size=self.vocab_size, dim=self.dim, num_layers=self.num_layers, head=self.head,
@@ -499,7 +499,11 @@ def train(args):
         log(f"[resume] step {st['step']}, {st['tokens']/1e6:.1f}M tokens seen")
     else:
         cfg = Config(**P); model = LEARNS(cfg).to(dev); st = None
-        log(f"[fresh] LEARNS v{VERSION}: {n_params(model)/1e6:.2f}M params, head={cfg.head}")
+        log(f"[fresh] LEARNS v{VERSION}: {n_params(model)/1e6:.2f}M params, head={cfg.head}, ternary={cfg.ternary_qat}")
+    # LEARNS trains balanced ternary, exclusively (v0.0018.1). Float training is refused unless explicitly asked for,
+    # because converting a float-trained model to ternary afterwards failed badly (Ternary Forge, negative result).
+    if not cfg.ternary_qat and os.environ.get("LEARNS_ALLOW_FLOAT") != "1":
+        raise SystemExit("[refused] this run's config trains in float (ternary_qat=False). LEARNS trains balanced ternary only.")
     if T.get("compile"):
         model.step_fn = torch.compile(_recurrence, dynamic=False)
     decay, no_decay = [], []

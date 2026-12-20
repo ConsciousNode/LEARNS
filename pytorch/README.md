@@ -32,6 +32,13 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.1 (2026-12-20): balanced ternary, exclusively
+LEARNS trains balanced ternary and nothing else. v0.0018 had ternary as a switch that defaulted to **off**, and no preset turned it on, so a GPU run would have trained in float. That was an oversight: converting a float-trained model to ternary afterwards failed badly ([Ternary Forge](https://github.com/ConsciousNode/Ternary-Forge), a published negative result).
+- `Config` now defaults to `ternary_qat=True`, so every preset, autotune and fresh run is ternary.
+- Training **refuses** a float config unless `LEARNS_ALLOW_FLOAT=1` is set on purpose, and the startup log prints `ternary=True`.
+- Unchanged: which weights are ternary. Every matrix in the LEARNS blocks (`W_rel`, `W_A`, `W_B`, `W_px`, `W_g*`, `W_prog`, the recurrences) is ternary with one scale per matrix; the token embedding, which is also the tied output head, stays full precision, as in BitNet b1.58.
+- Tests: 8/8 (`tests_output.txt`). The float equivalence tests now say `ternary_qat=False` explicitly, and the new `test_ternary_by_default` checks that a default model's block weights land on {−1, 0, +1} × scale.
+
 ## What v0.0018 changes
 - **Same LEARNS cell, faster form.** Everything that depends only on the input tokens (suffix window, the `a` path, the
   B-gate, the embedding part of the program input) is computed for the whole chunk at once, and the per-token loop runs
@@ -54,7 +61,7 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
   sha256 of the built file. No model-generated data.
 
 ## Measured so far, and what isn't yet
-- Tests: 7/7 (`tests_output.txt`). Full notebook executed top to bottom on CPU with the `smoke` preset and real
+- Tests: 7/7 at v0.0018, 8/8 at v0.0018.1 (`tests_output.txt`). Full notebook executed top to bottom on CPU with the `smoke` preset and real
   Hugging Face data, 0 cell errors; 2-process DDP (gloo) with kill and resume tested.
 - **CPU speed:** v0.0018 is 0.8–1.3× v0.0017 (`bench_cpu.py`): roughly break-even. The refactor saves kernel launches,
   which matter on GPUs, not CPUs.

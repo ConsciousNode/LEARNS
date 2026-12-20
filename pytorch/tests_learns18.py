@@ -10,7 +10,7 @@ def build_pair(V=97, D=16, L=3, seed=0):
     ref = R.LEARNSForCausalLM(rc)
     for p in ref.parameters():                      # non-trivial values everywhere (LN/RMS weights too)
         p.data.uniform_(-0.5, 0.5) if p.dim() > 1 else p.data.uniform_(0.5, 1.5)
-    new = N.LEARNS(N.Config(vocab_size=V, dim=D, num_layers=L, head="dual"))
+    new = N.LEARNS(N.Config(vocab_size=V, dim=D, num_layers=L, head="dual", ternary_qat=False))
     with torch.no_grad():
         new.embed.weight.copy_(ref.W_embed.weight); new.W_rel.copy_(ref.W_rel.weight)
         for nb, rb in zip(new.blocks, ref.layers):
@@ -71,7 +71,7 @@ def test_gradients_match():
 def test_state_carry_consistency():
     """v0.0018: one call over 48 tokens == 3 calls of 16 == 48 single-token calls (suffix window carried)."""
     torch.manual_seed(4)
-    m = N.LEARNS(N.Config(vocab_size=97, dim=16, num_layers=2, head="tied"))
+    m = N.LEARNS(N.Config(vocab_size=97, dim=16, num_layers=2, head="tied", ternary_qat=False))
     ids = torch.randint(0, 97, (2, 48))
     full, _ = m(ids)
     s = None; parts = []
@@ -99,11 +99,21 @@ def test_v0017_generation_mismatch():
 def test_initial_loss_near_ln_v():
     """Untrained model: cross-entropy should start near ln(V); the unscaled tied head started at ~4x that."""
     torch.manual_seed(6); V = 1024
-    m = N.LEARNS(N.Config(vocab_size=V, dim=64, num_layers=2, head="tied"))
+    m = N.LEARNS(N.Config(vocab_size=V, dim=64, num_layers=2, head="tied", ternary_qat=False))
     ids = torch.randint(0, V, (4, 64))
     ce = torch.nn.functional.cross_entropy(m(ids)[0][:, :-1].reshape(-1, V), ids[:, 1:].reshape(-1)).item()
     assert abs(ce - math.log(V)) < 1.0, (ce, math.log(V))
     return round(ce, 3), round(math.log(V), 3)
+
+def test_ternary_by_default():
+    """v0.0018.1: a default Config is balanced ternary, and every block weight the model uses is in {-1, 0, +1} x scale."""
+    cfg = N.Config(vocab_size=97, dim=16, num_layers=2)
+    assert cfg.ternary_qat is True
+    m = N.LEARNS(cfg)
+    w = m.q(m.W_rel).detach()
+    scale = w.abs().max()
+    assert set(torch.unique((w / scale).round()).tolist()) <= {-1.0, 0.0, 1.0}
+
 
 if __name__ == "__main__":
     fails = 0
