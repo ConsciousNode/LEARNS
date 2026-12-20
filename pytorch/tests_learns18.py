@@ -162,6 +162,8 @@ def test_tiers():
         n = sum(p.numel() for p in N.LEARNS(N.Config(**P)).parameters())
         got[k] = round(n / 1e6, 1)
         assert 0.85 * target < n < 1.1 * target, (k, n)
+    assert N.PRESETS["10m"]["vocab_size"] == 8192
+    assert len({N.PRESETS[k]["vocab_size"] for k in ("30m", "100m", "250m", "500m")}) == 1   # one shared prep
     return got
 
 

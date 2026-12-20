@@ -1,7 +1,7 @@
 import nbformat as nbf, json
 mod = open("learns18.py").read(); ref = open("ref_v0017.py").read(); corpus = open("cnsw_cell.py").read()
 md = lambda s: nbf.v4.new_markdown_cell(s); code = lambda s: nbf.v4.new_code_cell(s)
-cells = [md("""# LEARNS v0.0018.5 — Colab / Kaggle, balanced ternary all the way down
+cells = [md("""# LEARNS v0.0018.6 — Colab / Kaggle, balanced ternary all the way down
 **ConsciousNode SoftWorks · MIT.** Same LEARNS cell as v0.0017 (proven identical to float64 precision), rebuilt to use the hardware properly, plus a clean SFT set.
 
 **What's new**
@@ -50,19 +50,35 @@ TOTAL_TOKENS    = 0       # 0 = use the preset's budget (about one pass over the
 PRESET_OVERRIDE = os.environ.get("LEARNS_PRESET", "")   # "" = pick by hardware, or a tier: "10m", "30m", "100m", "250m", "500m"
 # -------------------------------------------------------------------------------------------
 
+# Reuse a finished prep (tokenizer + token files only, no checkpoint) for a new model: "auto" takes the newest
+# Kaggle input that has one, or give the path of another run folder. The tiers 30m-500m can all share one prep;
+# 10m needs its own (different vocabulary). Cell 3 refuses a prep whose vocabulary doesn't match the tier.
+DATA_FROM = os.environ.get("LEARNS_DATA_FROM", "")
+
 if IN_KAGGLE:
     RUN = "/kaggle/working/learns18_run"
     prev = sorted(glob.glob("/kaggle/input/*/learns18_run/ckpt/model.safetensors"))
-    if prev and not os.path.exists(f"{RUN}/ckpt/model.safetensors"):
+    if prev and not DATA_FROM and not os.path.exists(f"{RUN}/ckpt/model.safetensors"):
         shutil.copytree(os.path.dirname(os.path.dirname(prev[-1])), RUN, dirs_exist_ok=True)
         print("Resuming from a previous Kaggle version:", os.path.dirname(os.path.dirname(prev[-1])))
 elif IN_COLAB:
     from google.colab import drive
     drive.mount("/content/drive")
-    RUN = "/content/drive/MyDrive/learns18_run"
+    RUN = os.environ.get("LEARNS_RUN", "/content/drive/MyDrive/learns18_run")
 else:
-    RUN = os.path.abspath("learns18_run")
+    RUN = os.path.abspath(os.environ.get("LEARNS_RUN", "learns18_run"))
 os.makedirs(RUN, exist_ok=True)
+if DATA_FROM and not os.path.exists(f"{RUN}/tokenizer.json"):
+    src = DATA_FROM
+    if src == "auto":
+        found = sorted(glob.glob("/kaggle/input/*/learns18_run/tokenizer.json"))
+        src = os.path.dirname(found[-1]) if found else ""
+    if src and os.path.exists(f"{src}/tokenizer.json"):
+        shutil.copy(f"{src}/tokenizer.json", RUN)
+        shutil.copytree(f"{src}/data", f"{RUN}/data", dirs_exist_ok=True)
+        print("Reusing tokenizer and data (no checkpoint) from:", src)
+    else:
+        print("LEARNS_DATA_FROM is set but no prepared run was found there; prep will build its own.")
 print("Run folder:", RUN)"""),
 md("## Cell 2 — The complete CNSW corpus (embedded, unchanged from v0.0017)"),
 code(corpus),
@@ -76,6 +92,11 @@ P = dict(L.PRESETS[PRESET], head="tied")
 if os.path.exists(f"{RUN}/preset.json"):                  # a run keeps its original shape across sessions
     P = json.load(open(f"{RUN}/preset.json")); print("Using this run's saved preset.")
 json.dump(P, open(f"{RUN}/preset.json", "w"))
+if os.path.exists(f"{RUN}/tokenizer.json"):                # a reused prep must speak this tier's vocabulary
+    _tv = L.load_tokenizer(f"{RUN}/tokenizer.json").get_vocab_size()
+    if _tv > P["vocab_size"] or _tv < 0.9 * P["vocab_size"]:
+        raise SystemExit(f"This run's tokenizer has {_tv} tokens but tier {PRESET} expects {P['vocab_size']}. "
+                         "10m uses its own 8,192-token prep; 30m-500m share the 16,384-token one.")
 TOTAL = TOTAL_TOKENS or P.get("train_tokens", P["prep_tokens"])
 N_PROC = max(1, HW["n_gpu"])
 print("Hardware:", HW)

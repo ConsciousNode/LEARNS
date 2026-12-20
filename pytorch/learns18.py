@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.5"
+VERSION = "0.0018.6"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -50,14 +50,16 @@ def amp_dtype():
         return None
     return torch.bfloat16 if torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16
 
-PRESETS = {  # v0.0018.2: five size tiers, 10M to 0.5B, all balanced ternary. train_tokens ~ 20 per parameter.
+PRESETS = {  # five size tiers, 10M to 0.5B, all balanced ternary. train_tokens ~ 20 per parameter.
+    # v0.0018.6: two tokenizers. 10m has its own 8,192-token vocabulary (so the embedding doesn't eat a tiny model);
+    # 30m-500m share one 16,384-token vocabulary, so one prep feeds all four and the big ones can teach the small ones.
     # prep_tokens is what goes on disk (uint16, 2 bytes/token); capped at 5B (10 GB) to fit Kaggle's working disk,
     # so the 500m tier sees its data about twice. Windows are sampled at random, so any train/prep ratio works.
     "10m":   dict(vocab_size=8192,  dim=320,  num_layers=8,  seq_len=512,  chunk_len=64, lr=6e-4,   prep_tokens=200_000_000, train_tokens=200_000_000),
     "30m":   dict(vocab_size=16384, dim=448,  num_layers=12, seq_len=512,  chunk_len=64, lr=5e-4,   prep_tokens=600_000_000, train_tokens=600_000_000),
     "100m":  dict(vocab_size=16384, dim=768,  num_layers=16, seq_len=512,  chunk_len=64, lr=4e-4,   prep_tokens=2_000_000_000, train_tokens=2_000_000_000),
-    "250m":  dict(vocab_size=32768, dim=1152, num_layers=18, seq_len=1024, chunk_len=64, lr=3e-4,   prep_tokens=5_000_000_000, train_tokens=5_000_000_000),
-    "500m":  dict(vocab_size=32768, dim=1536, num_layers=21, seq_len=1024, chunk_len=64, lr=2.5e-4, prep_tokens=5_000_000_000, train_tokens=10_000_000_000),
+    "250m":  dict(vocab_size=16384, dim=1152, num_layers=19, seq_len=1024, chunk_len=64, lr=3e-4,   prep_tokens=5_000_000_000, train_tokens=5_000_000_000),
+    "500m":  dict(vocab_size=16384, dim=1536, num_layers=22, seq_len=1024, chunk_len=64, lr=2.5e-4, prep_tokens=5_000_000_000, train_tokens=10_000_000_000),
     "smoke": dict(vocab_size=1024,  dim=64,   num_layers=2,  seq_len=128,  chunk_len=32, lr=1e-3,   prep_tokens=2_000_000, train_tokens=2_000_000),
 }
 

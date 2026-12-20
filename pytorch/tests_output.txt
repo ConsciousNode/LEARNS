@@ -7,7 +7,7 @@ PASS test_v0017_generation_mismatch: 3.2414223426070112
 PASS test_initial_loss_near_ln_v: (7.426, 6.931)
 PASS test_ternary_by_default: None
 PASS test_ternary_all_the_way_down: sub-threshold change 1.4e-15 (float control 1.1e-03), initial loss 5.559 vs ln V 5.352
-PASS test_tiers: {'10m': 10.5, '30m': 30.0, '100m': 100.5, '250m': 259.5, '500m': 508.2}
+PASS test_tiers: {'10m': 10.5, '30m': 30.0, '100m': 100.5, '250m': 252.5, '500m': 504.2}
 Unpacked the CNSW corpus (Vols 1-4 + Paper 129). Train: 2,632,322 B (Vol 4 whole) | Val: 66,934 B | Test (Paper 129): 45,947 B
 PASS test_corpus_split_and_pass_caps: val leak 0/23 | reads vols1-3/vol4: {'10m': '8.0/32.0', '30m': '8.0/32.0', '100m': '8.0/32.0', '250m': '8.0/32.0', '500m': '8.0/32.0'}
 Unpacked the CNSW corpus (Vols 1-4 + Paper 129). Train: 2,632,322 B (Vol 4 whole) | Val: 66,934 B | Test (Paper 129): 45,947 B

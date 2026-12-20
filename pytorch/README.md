@@ -32,6 +32,14 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.6 (2026-12-20): two tokenizers for the family, one shared prep
+
+- **10m keeps its own 8,192-token vocabulary;** at that size a bigger vocabulary would eat a large share of the model.
+- **30m, 100m, 250m and 500m now share one 16,384-token vocabulary** (250m and 500m were 32,768). One prep feeds all four, their scores can be compared directly, and a big checkpoint can later be distilled into a smaller one. The embedding parameters this freed went back into the model as layers: 250m is now 1152 wide × 19 layers (252.5M), 500m is 1536 × 22 (504.2M).
+- **Reuse a prep without its checkpoint:** set `LEARNS_DATA_FROM=auto` (Kaggle: the newest input that has a prepared run) or a path to another run folder. Only the tokenizer and token files are copied, and the new run starts a fresh model. Build the prep once at the biggest tier you'll train in a group (its token budget covers the smaller tiers), ideally as a CPU-only `LEARNS_PREP_ONLY=1` session. On Colab, `LEARNS_RUN` names the run folder, so different tiers can live side by side on Drive.
+- **Vocabulary guard:** Cell 3 stops with a clear message if a reused tokenizer doesn't match the tier (for example, the 10m prep handed to a 100m run).
+- Tests: 13/13 plus the two-process ZeRO check; the tier test now also checks the vocabulary split. Cells 1 and 3 were run against a fake prepared run to check that reuse copies only tokenizer + data and that a mismatched vocabulary is refused.
+
 ## v0.0018.5 (2026-12-20): critters and plants
 
 - **New pre-training source: nature.** Articles about animals, plants, fungi, ecology and pet breeds and care, filtered from **English Wikipedia** and **Simple English Wikipedia** (same CC BY-SA license). Simple English is written in plain short sentences, the register an educational tool for kids should speak in. One Simple English row is read for every two English ones.
