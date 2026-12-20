@@ -1,5 +1,6 @@
 """Tests for LEARNS v0.0018. Each test can fail (positive controls included)."""
 import torch, math, sys
+import torch.nn.functional as F
 torch.set_default_dtype(torch.float64)
 import ref_v0017 as R
 import learns18 as N
@@ -10,7 +11,7 @@ def build_pair(V=97, D=16, L=3, seed=0):
     ref = R.LEARNSForCausalLM(rc)
     for p in ref.parameters():                      # non-trivial values everywhere (LN/RMS weights too)
         p.data.uniform_(-0.5, 0.5) if p.dim() > 1 else p.data.uniform_(0.5, 1.5)
-    new = N.LEARNS(N.Config(vocab_size=V, dim=D, num_layers=L, head="dual", ternary_qat=False))
+    new = N.LEARNS(N.Config(vocab_size=V, dim=D, num_layers=L, head="dual", ternary_qat=False, ternary_embed=False))  # v0.0017 never quantized its embedding
     with torch.no_grad():
         new.embed.weight.copy_(ref.W_embed.weight); new.W_rel.copy_(ref.W_rel.weight)
         for nb, rb in zip(new.blocks, ref.layers):
@@ -113,6 +114,55 @@ def test_ternary_by_default():
     w = m.q(m.W_rel).detach()
     scale = w.abs().max()
     assert set(torch.unique((w / scale).round()).tolist()) <= {-1.0, 0.0, 1.0}
+
+def test_ternary_all_the_way_down():
+    """v0.0018.2: the token embedding (input lookup and tied output head) is ternary too. Checked three ways: the
+    lookup returns rows of the ternary matrix, the head's logits come from the ternary matrix, and changing an
+    embedding weight without changing its ternary value (or the scale) leaves the output unchanged."""
+    torch.manual_seed(5)
+    V, D = 211, 32
+    m = N.LEARNS(N.Config(vocab_size=V, dim=D, num_layers=2))
+    assert m.cfg.ternary_embed is True
+    E = m.E().detach(); s = E.abs().max()
+    assert set(torch.unique((E / s).round()).tolist()) <= {-1.0, 0.0, 1.0}
+    ids = torch.randint(0, V, (2, 12))
+    with torch.no_grad():
+        logits, _ = m(ids)
+        H, R, _ = m(ids, return_hidden=True)
+        manual = (m.out_norm(H + R) @ E.t()) * D ** -0.5
+        assert torch.allclose(logits, manual, atol=1e-6)
+        # nudge two weights in opposite directions by the same amount, both far from the threshold: absmean
+        # and every ternary value stay the same, so a ternary embedding gives identical logits
+        W = m.embed.weight; thr = 0.5 * W.abs().mean()
+        big = (W.abs() > 3 * thr).nonzero()
+        (i0, j0), (i1, j1) = big[0].tolist(), big[1].tolist()
+        d = 0.01 * thr
+        W[i0, j0] += d * torch.sign(W[i0, j0]); W[i1, j1] -= d * torch.sign(W[i1, j1])
+        after, _ = m(ids)
+        diff = (after - logits).abs().max().item()
+    assert diff < 1e-5, diff
+    # control: the same nudge on a float embedding does change the logits, so the check above can fail
+    torch.manual_seed(5)
+    c = N.LEARNS(N.Config(vocab_size=V, dim=D, num_layers=2, ternary_embed=False))
+    with torch.no_grad():
+        before, _ = c(ids)
+        c.embed.weight[i0, j0] += d * torch.sign(c.embed.weight[i0, j0]); c.embed.weight[i1, j1] -= d * torch.sign(c.embed.weight[i1, j1])
+        ctrl = (c(ids)[0] - before).abs().max().item()
+    assert ctrl > 1e-4, ctrl
+    ce = F.cross_entropy(logits.view(-1, V), torch.randint(0, V, (2 * 12,))).item()
+    assert abs(ce - math.log(V)) < 1.0, (ce, math.log(V))   # still starts near ln V with a ternary head
+    return f"sub-threshold change {diff:.1e} (float control {ctrl:.1e}), initial loss {ce:.3f} vs ln V {math.log(V):.3f}"
+
+def test_tiers():
+    """v0.0018.2: the five tiers land on their target sizes (real parameter counts, tied head)."""
+    want = {"10m": 10e6, "30m": 30e6, "100m": 100e6, "250m": 250e6, "500m": 500e6}
+    got = {}
+    for k, target in want.items():
+        P = N.PRESETS[k]
+        n = sum(p.numel() for p in N.LEARNS(N.Config(**P)).parameters())
+        got[k] = round(n / 1e6, 1)
+        assert 0.85 * target < n < 1.1 * target, (k, n)
+    return got
 
 
 if __name__ == "__main__":

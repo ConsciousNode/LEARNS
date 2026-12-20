@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.1"
+VERSION = "0.0018.2"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -50,24 +50,24 @@ def amp_dtype():
         return None
     return torch.bfloat16 if torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16
 
-PRESETS = {  # sized for the token budget a free session can actually feed (see README cell)
-    "cpu":   dict(vocab_size=8192,  dim=256,  num_layers=6,  seq_len=256,  chunk_len=64, lr=6e-4, prep_tokens=30_000_000),
-    "t4x1":  dict(vocab_size=16384, dim=512,  num_layers=8,  seq_len=512,  chunk_len=64, lr=5e-4, prep_tokens=400_000_000),
-    "t4x2":  dict(vocab_size=16384, dim=640,  num_layers=10, seq_len=512,  chunk_len=64, lr=5e-4, prep_tokens=800_000_000),
-    "p100":  dict(vocab_size=16384, dim=512,  num_layers=8,  seq_len=512,  chunk_len=64, lr=5e-4, prep_tokens=400_000_000),
-    "a100":  dict(vocab_size=32768, dim=1024, num_layers=16, seq_len=1024, chunk_len=64, lr=4e-4, prep_tokens=3_000_000_000),
-    "smoke": dict(vocab_size=1024,  dim=64,   num_layers=2,  seq_len=128,  chunk_len=32, lr=1e-3, prep_tokens=2_000_000),
+PRESETS = {  # v0.0018.2: five size tiers, 10M to 0.5B, all balanced ternary. train_tokens ~ 20 per parameter.
+    # prep_tokens is what goes on disk (uint16, 2 bytes/token); capped at 5B (10 GB) to fit Kaggle's working disk,
+    # so the 500m tier sees its data about twice. Windows are sampled at random, so any train/prep ratio works.
+    "10m":   dict(vocab_size=8192,  dim=320,  num_layers=8,  seq_len=512,  chunk_len=64, lr=6e-4,   prep_tokens=200_000_000, train_tokens=200_000_000),
+    "30m":   dict(vocab_size=16384, dim=448,  num_layers=12, seq_len=512,  chunk_len=64, lr=5e-4,   prep_tokens=600_000_000, train_tokens=600_000_000),
+    "100m":  dict(vocab_size=16384, dim=768,  num_layers=16, seq_len=512,  chunk_len=64, lr=4e-4,   prep_tokens=2_000_000_000, train_tokens=2_000_000_000),
+    "250m":  dict(vocab_size=32768, dim=1152, num_layers=18, seq_len=1024, chunk_len=64, lr=3e-4,   prep_tokens=5_000_000_000, train_tokens=5_000_000_000),
+    "500m":  dict(vocab_size=32768, dim=1536, num_layers=21, seq_len=1024, chunk_len=64, lr=2.5e-4, prep_tokens=5_000_000_000, train_tokens=10_000_000_000),
+    "smoke": dict(vocab_size=1024,  dim=64,   num_layers=2,  seq_len=128,  chunk_len=32, lr=1e-3,   prep_tokens=2_000_000, train_tokens=2_000_000),
 }
 
 def pick_preset(hw):
+    """Default tier for the hardware. Any tier can be chosen with LEARNS_PRESET; this is only the starting guess."""
     if not hw["cuda"]:
-        return "cpu"
-    name, n, vram = hw["gpu"], hw["n_gpu"], hw["vram_gb"]
-    if "P100" in name:
-        return "p100"
-    if hw["cc"][0] >= 8 and vram >= 35:
-        return "a100"
-    return "t4x2" if n >= 2 else "t4x1"
+        return "10m"
+    if hw["cc"][0] >= 8 and hw["vram_gb"] >= 35:
+        return "250m"
+    return "100m" if hw["n_gpu"] >= 2 else "30m"
 
 # ----------------------------------------------------------------------------------------------- model
 def ste_ternary(w):
@@ -100,11 +100,12 @@ class Block(nn.Module):
         self.norm = RMSNorm(D)
 
 class Config:
-    def __init__(self, vocab_size=8192, dim=256, num_layers=6, head="tied", ternary_qat=True, **_):
+    def __init__(self, vocab_size=8192, dim=256, num_layers=6, head="tied", ternary_qat=True, ternary_embed=True, **_):
         self.vocab_size, self.dim, self.num_layers, self.head, self.ternary_qat = vocab_size, dim, num_layers, head, ternary_qat
+        self.ternary_embed = ternary_embed   # v0.0018.2: the token embedding (and so the tied head) is ternary too
     def to_dict(self):
         return dict(vocab_size=self.vocab_size, dim=self.dim, num_layers=self.num_layers, head=self.head,
-                    ternary_qat=self.ternary_qat, version=VERSION)
+                    ternary_qat=self.ternary_qat, ternary_embed=self.ternary_embed, version=VERSION)
 
 def _recurrence(h, RA, RB, a, gB, ea, Rcat, Hcat, WgA, Wpxk, Wprog, cos, sin, nw, eps, recA, recB, lnA, lnB, ret: float):
     """The true per-token recurrence for one chunk. a, gB, ea: lists (per layer) of (B, T, D). Returns per-step
@@ -151,6 +152,10 @@ class LEARNS(nn.Module):
     def q(self, w):
         return ste_ternary(w) if self.cfg.ternary_qat else w
 
+    def E(self):
+        """The token embedding as the model uses it: ternary (one scale) when ternary_embed is on, all the way down."""
+        return self.q(self.embed.weight) if self.cfg.ternary_embed else self.embed.weight
+
     def init_state(self, B, device, dtype=torch.float32):
         D = self.cfg.dim
         z = torch.zeros(B, D, device=device, dtype=dtype)
@@ -173,7 +178,7 @@ class LEARNS(nn.Module):
     def forward(self, ids, state=None, return_hidden=False):
         B, T = ids.shape
         D, L = self.cfg.dim, self.cfg.num_layers
-        emb = self.embed(ids)
+        emb = F.embedding(ids, self.E())
         if state is None:
             state = self.init_state(B, ids.device, emb.dtype)
         h, RA, RB, hist, pos = state
@@ -209,7 +214,7 @@ class LEARNS(nn.Module):
             return R @ self.q(self.W_frontier).t() + H @ self.q(self.W_present).t()
         # Tied head: the embedding is N(0,1) per element (as in v0.0017), so scale by 1/sqrt(D) to start at
         # unit-variance logits (initial loss ~ ln V instead of ~ ln V + D/2).
-        return (self.out_norm(H + R) @ self.embed.weight.t()) * (self.cfg.dim ** -0.5)
+        return (self.out_norm(H + R) @ self.E().t()) * (self.cfg.dim ** -0.5)
 
 def detach_state(s):
     h, RA, RB, hist, pos = s
@@ -509,8 +514,14 @@ def train(args):
     decay, no_decay = [], []
     for nme, p in model.named_parameters():
         (no_decay if (p.dim() < 2 or "embed" in nme) else decay).append(p)
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": no_decay, "weight_decay": 0.0}],
-                            lr=P["lr"], betas=(0.9, 0.95), fused=dev.type == "cuda")
+    groups = [{"params": decay, "weight_decay": 0.1}, {"params": no_decay, "weight_decay": 0.0}]
+    if ddp and os.environ.get("LEARNS_ZERO", "1") == "1":
+        # ZeRO-1 (built into PyTorch): each GPU keeps the AdamW state for only its share of the weights, so the
+        # optimizer's 8 bytes/param are split across GPUs instead of copied. Same math as plain AdamW.
+        from torch.distributed.optim import ZeroRedundancyOptimizer
+        opt = ZeroRedundancyOptimizer(groups, optimizer_class=torch.optim.AdamW, lr=P["lr"], betas=(0.9, 0.95))
+    else:
+        opt = torch.optim.AdamW(groups, lr=P["lr"], betas=(0.9, 0.95), fused=dev.type == "cuda")
     scaler = torch.amp.GradScaler("cuda") if dt == torch.float16 else None
     step, tokens = 0, 0
     if st:
@@ -548,11 +559,15 @@ def train(args):
             log(f"step {step:6d} | {tokens/1e6:8.2f}M tok | loss {loss:.4f} | lr {lr:.2e} | {tps:,.0f} tok/s{' | val bpb ' + vb if vb else ''}")
             if rank == 0:
                 open(csv, "a").write(f"{step},{tokens},{loss:.5f},{lr:.3e},{cnsw_w},{tps:.0f},{vb},{now - t_start:.0f}\n")
-        flag = torch.tensor([1.0 if (now - t_start) / 60 > args.minutes else 0.0], device=dev)
+        # Stop and checkpoint decisions are shared across ranks (ZeRO's gather needs every rank to take part).
+        flag = torch.tensor([1.0 if (now - t_start) / 60 > args.minutes else 0.0,
+                             1.0 if (now - last_ckpt) / 60 > args.ckpt_minutes else 0.0], device=dev)
         if ddp: dist.all_reduce(flag)
-        stop = flag.item() > 0
-        if rank == 0 and (stop or tokens >= total or (now - last_ckpt) / 60 > args.ckpt_minutes):
-            save_ckpt(run, model, opt, scaler, {"step": step, "tokens": tokens}); last_ckpt = now
+        stop, ckpt_due = flag[0].item() > 0, flag[1].item() > 0
+        if stop or tokens >= total or ckpt_due:
+            if hasattr(opt, "consolidate_state_dict"): opt.consolidate_state_dict(to=0)   # ZeRO: gather shards
+            if rank == 0: save_ckpt(run, model, opt, scaler, {"step": step, "tokens": tokens})
+            last_ckpt = now
             log(f"[ckpt] saved at step {step}")
     if rank == 0:
         tb = eval_bpb(model, tok, ev["test"], dev, dt)

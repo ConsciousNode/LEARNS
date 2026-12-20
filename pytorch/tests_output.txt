@@ -6,3 +6,7 @@ PASS test_state_carry_consistency: (0.0, 3.6637359812630166e-15)
 PASS test_v0017_generation_mismatch: 3.2414223426070112
 PASS test_initial_loss_near_ln_v: (7.426, 6.931)
 PASS test_ternary_by_default: None
+PASS test_ternary_all_the_way_down: sub-threshold change 1.4e-15 (float control 1.1e-03), initial loss 5.559 vs ln V 5.352
+PASS test_tiers: {'10m': 10.5, '30m': 30.0, '100m': 100.5, '250m': 259.5, '500m': 508.2}
+ZeRO vs plain AdamW weights: 7.15e-07 | optimizer state: 3.73e-09 | control (lr x2): 6.40e-02
+PASS

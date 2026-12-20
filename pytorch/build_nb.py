@@ -1,7 +1,7 @@
 import nbformat as nbf, json
 mod = open("learns18.py").read(); ref = open("ref_v0017.py").read(); corpus = open("cnsw_cell.py").read()
 md = lambda s: nbf.v4.new_markdown_cell(s); code = lambda s: nbf.v4.new_code_cell(s)
-cells = [md("""# LEARNS v0.0018 — Colab / Kaggle, hardware-efficient
+cells = [md("""# LEARNS v0.0018.2 — Colab / Kaggle, balanced ternary all the way down
 **ConsciousNode SoftWorks · MIT.** Same LEARNS cell as v0.0017 (proven identical to float64 precision), rebuilt to use the hardware properly, plus a clean SFT set.
 
 **What's new**
@@ -21,17 +21,19 @@ cells = [md("""# LEARNS v0.0018 — Colab / Kaggle, hardware-efficient
 - Every session trains for `SESSION_MINUTES`, saves, and stops. Run it again to continue. The learning-rate schedule spans `TOTAL_TOKENS` across all sessions."""),
 md("## Cell 1 — Environment, hardware, run folder"),
 code("""import os, sys, json, glob, shutil, subprocess
-subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tokenizers", "datasets", "safetensors"], check=True)
-import torch
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tokenizers<1", "datasets", "safetensors"], check=True)
+import torch, time
+NB_START = time.time()   # the session clock starts here; training stops in time for Kaggle's 12-hour limit
 
 IN_COLAB = "google.colab" in sys.modules or os.path.exists("/content")
 IN_KAGGLE = os.path.exists("/kaggle/working")
 
 # ---- knobs -------------------------------------------------------------------------------
-SESSION_MINUTES = float(os.environ.get("LEARNS_MINUTES", 11 * 60 if IN_KAGGLE else 150))  # training time this session (Kaggle headless max 12 h)
+SESSION_MINUTES = float(os.environ.get("LEARNS_MINUTES", 11.5 * 60 if IN_KAGGLE else 150))  # whole-session budget, counted from Cell 1 (Kaggle headless max 12 h); prep and autotune come out of it
+PREP_ONLY       = os.environ.get("LEARNS_PREP_ONLY") == "1"   # 1 = build tokenizer + data and stop (run it in a CPU session to save GPU quota)
 SFT_STEPS       = int(os.environ.get("LEARNS_SFT_STEPS", 0))   # 0 = about two passes over the SFT set
 TOTAL_TOKENS    = 0       # 0 = use the preset's budget (about one pass over the prepared data)
-PRESET_OVERRIDE = os.environ.get("LEARNS_PRESET", "")   # "", "cpu", "t4x1", "t4x2", "p100", "a100"
+PRESET_OVERRIDE = os.environ.get("LEARNS_PRESET", "")   # "" = pick by hardware, or a tier: "10m", "30m", "100m", "250m", "500m"
 # -------------------------------------------------------------------------------------------
 
 if IN_KAGGLE:
@@ -60,15 +62,17 @@ P = dict(L.PRESETS[PRESET], head="tied")
 if os.path.exists(f"{RUN}/preset.json"):                  # a run keeps its original shape across sessions
     P = json.load(open(f"{RUN}/preset.json")); print("Using this run's saved preset.")
 json.dump(P, open(f"{RUN}/preset.json", "w"))
-TOTAL = TOTAL_TOKENS or P["prep_tokens"]
+TOTAL = TOTAL_TOKENS or P.get("train_tokens", P["prep_tokens"])
 N_PROC = max(1, HW["n_gpu"])
 print("Hardware:", HW)
-print(f"Preset {PRESET}: {P} | AMP: {L.amp_dtype()} | processes: {N_PROC} | training target {TOTAL/1e6:.0f}M tokens")
+print(f"Tier {PRESET}: {P} | AMP: {L.amp_dtype()} | processes: {N_PROC} | training target {TOTAL/1e6:.0f}M tokens")
 m = L.LEARNS(L.Config(**P)); print(f"Model: {L.n_params(m)/1e6:.2f}M parameters"); del m"""),
 md("## Cell 4 — Tokenizer + pre-tokenized data (resumable; skipped when already done)\nWikipedia (CC BY-SA) and FineWeb-Edu (ODC-BY) are streamed once and stored as uint16 token files in the run folder."),
 code("""L.prep(RUN, "cnsw_corpus", P["prep_tokens"], P["vocab_size"])"""),
 md("## Cell 5 — Autotune: batch size and torch.compile, by measured tokens/s\nOptional second cell: v0.0017 vs v0.0018 on this exact hardware."),
-code("""if not os.path.exists(f"{RUN}/tune.json") or json.load(open(f"{RUN}/tune.json")).get("hw", {}).get("gpu") != HW.get("gpu"):
+code("""if PREP_ONLY:
+    raise SystemExit("PREP_ONLY: data is ready in the run folder. Save this version, then add its output as input to the GPU run.")
+if not os.path.exists(f"{RUN}/tune.json") or json.load(open(f"{RUN}/tune.json")).get("hw", {}).get("gpu") != HW.get("gpu"):
     L.autotune(RUN, P)
 else:
     print("Using saved tune:", json.load(open(f"{RUN}/tune.json")))"""),
@@ -94,7 +98,9 @@ a = _bench(old, B, old_dt); del old
 new = L.LEARNS(L.Config(**P)).to(dev); b = _bench(new, B, L.amp_dtype())
 print(f"batch {B}: v0.0017 {a:,.0f} tokens/s ({old_dt}) | v0.0018 {b:,.0f} tokens/s ({L.amp_dtype()}) | {b/a:.2f}x per GPU, before DDP and compile")"""),
 md("## Cell 6 — Pre-train (all GPUs, time-budgeted, resumes automatically)"),
-code("""!torchrun --standalone --nproc_per_node={N_PROC} learns18.py train --run "{RUN}" --total_tokens {TOTAL} --minutes {max(1, SESSION_MINUTES - 15) if SESSION_MINUTES > 30 else SESSION_MINUTES} --ckpt_minutes 20"""),
+code("""TRAIN_MIN = max(1, SESSION_MINUTES - (time.time() - NB_START) / 60 - 10)   # what's left of the session, minus 10 min for the final save, eval and export
+print(f"Training for {TRAIN_MIN:.0f} minutes this session")
+!torchrun --standalone --nproc_per_node={N_PROC} learns18.py train --run "{RUN}" --total_tokens {TOTAL} --minutes {TRAIN_MIN} --ckpt_minutes 20"""),
 code("""import csv
 rows = list(csv.DictReader(open(f"{RUN}/train_log.csv")))
 try:

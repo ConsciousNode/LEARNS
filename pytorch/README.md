@@ -32,6 +32,16 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.2 (2026-12-20): ternary all the way down, five tiers, ZeRO-1
+
+- **The token embedding is ternary too** (`ternary_embed=True`, the default). The input lookup and the tied output head both use the ternary matrix, so every weight matrix LEARNS trains is balanced ternary. RMSNorm/LayerNorm gains, biases and the rotation angles stay as small float vectors (one number per channel, not matrices).
+- **Five size tiers, 10M to 0.5B** (real counts, tied head): `10m` 10.5M, `30m` 30.0M, `100m` 100.5M, `250m` 259.5M, `500m` 508.2M. Each trains ~20 tokens per parameter (`train_tokens`). Data on disk (`prep_tokens`) is capped at 5B tokens (10 GB) to fit Kaggle's working disk, so the 500m tier sees its data about twice. Pick a tier with `LEARNS_PRESET`; the default by hardware is 10m (CPU), 30m (one GPU), 100m (two GPUs), 250m (A100).
+- **ZeRO-1 on multi-GPU:** AdamW's state is split across the GPUs (PyTorch's built-in `ZeroRedundancyOptimizer`) instead of copied to each. Same math as plain AdamW; `LEARNS_ZERO=0` turns it off.
+- **Session deadline:** the notebook counts the session from Cell 1, so data prep and autotune come out of the 11.5 h budget and training stops in time for Kaggle's 12 h limit.
+- **`LEARNS_PREP_ONLY=1`:** builds the tokenizer and data and stops, so prep can run in a CPU session without spending GPU quota.
+- **`tokenizers<1` pinned:** tokenizers 1.0.0 on PyPI drops the `trainers` module LEARNS needs.
+- Tests: 10/10 plus a two-process ZeRO check (`test_zero_ddp.py`: ZeRO and plain AdamW give the same weights to 7e-7, control with doubled lr differs by 6e-2), and a two-process CPU train → checkpoint → resume run.
+
 ## v0.0018.1 (2026-12-20): balanced ternary, exclusively
 LEARNS trains balanced ternary and nothing else. v0.0018 had ternary as a switch that defaulted to **off**, and no preset turned it on, so a GPU run would have trained in float. That was an oversight: converting a float-trained model to ternary afterwards failed badly ([Ternary Forge](https://github.com/ConsciousNode/Ternary-Forge), a published negative result).
 - `Config` now defaults to `ternary_qat=True`, so every preset, autotune and fresh run is ternary.
