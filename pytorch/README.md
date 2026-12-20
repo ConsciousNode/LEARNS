@@ -32,6 +32,16 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.4 (2026-12-20): code and HTML from The Stack, kept clean
+
+- **New pre-training source: code.** HTML, CSS, JavaScript and Python from BigCode's **The Stack (dedup v1.2)**: permissively licensed code only, with developers' opt-out requests honored upstream. It makes up **10% of the web data** (Wikipedia and FineWeb-Edu 45% each). Web sources are now sampled in proportion to their size, so that 10% holds at training time too.
+- **Cleaned before it's kept.** Files are dropped if they are over 100 KB, minified (lines over 1,000 characters), mostly non-text, auto-generated, or contain a private key or API token (AWS, GitHub, Slack, OpenAI-style). E-mail and IP addresses are redacted to `<EMAIL>` / `<IP>`, because The Stack's card says its own PII redaction is unfinished.
+- **Every kept file is attributed.** `data/code_provenance.jsonl` records the repository, path, licenses and file hash of each file, as The Stack's terms ask (the original licenses' attribution clauses still apply).
+- **It's gated, so it needs your token.** Accept The Stack's terms on Hugging Face, then add your token as a secret named `HF_TOKEN` (Kaggle: Add-ons → Secrets; Colab: the key icon). Cell 1 picks it up and never prints it. Without a token, prep runs as before and Wikipedia and FineWeb-Edu take the code share.
+- **Keep the run private.** The prepared token files are derived from The Stack, and its terms require anyone who shares the dataset to pass its terms along. Keep the Kaggle notebook and its output private; the exported model, tokenizer and logs are fine to publish. Each new run's prep streams the current version of The Stack, which honors later removal requests.
+- Chat fine-tuning stays human-written only (oasst2, Dolly-15k). No model-generated data anywhere.
+- Tests: 12/12 plus the two-process ZeRO check. The new test covers the filters, the redaction, the 10% share, and that prep resumes the code stream after the last row it read.
+
 ## v0.0018.3 (2026-12-20): capped passes over the CNSW corpus; the audits train
 
 - **The corpus share no longer grows with the tier.** v0.0018.2 drew a fixed 15% of every batch (35% in the decay) from the CNSW corpus, which at the larger tiers meant reading it hundreds to thousands of times (~600 at 100m, ~3,000 at 500m): memorization, not learning. Now each run reads **Vols 1-3 at most 8 times and Vol 4 at most 32 times**, at every tier. The shares are worked out from the corpus size and the run's token target, and 40% of those reads still land in the final 20% (the decay) as before. Change the caps with `LEARNS_CNSW_PASSES="8,32"`.

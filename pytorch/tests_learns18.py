@@ -196,6 +196,51 @@ def test_corpus_split_and_pass_caps():
     return f"val leak {leaked}/{len(val_paras)} | reads vols1-3/vol4: {reads}"
 
 
+def test_code_filters_and_mix():
+    """v0.0018.4: The Stack filters (minified, huge, private keys, generated files dropped; e-mails redacted), web
+    sources sampled by size, and prep resumes the code stream after the last row it read, not the last one it kept."""
+    keep = N._clean_code({"content": "<p>hi, mail me at a.b@example.org</p>", "max_line_length": 40, "alphanum_fraction": 0.6})
+    assert keep == "<p>hi, mail me at <EMAIL></p>", keep
+    assert N._clean_code({"content": "connect('192.168.1.20', port)"}) == "connect('<IP>', port)"
+    assert N._clean_code({"content": "version = '1.2.3'"}) == "version = '1.2.3'"   # not an IP
+    for bad in ({"content": "x" * 200_000}, {"content": "a", "max_line_length": 5000},
+                {"content": "-----BEGIN RSA PRIVATE KEY-----"}, {"content": "// auto-generated file\nvar a;"},
+                {"content": "@@@###", "alphanum_fraction": 0.1}):
+        assert N._clean_code(bad) is None, bad
+    import tempfile, json as J
+    from tokenizers import Tokenizer, models, pre_tokenizers, trainers
+    run = tempfile.mkdtemp(); d = tempfile.mkdtemp(); cwd = os.getcwd(); os.chdir(d)
+    try: exec(open(os.path.join(cwd, "cnsw_cell.py")).read(), {})
+    finally: os.chdir(cwd)
+    tk = Tokenizer(models.BPE()); tk.pre_tokenizer = pre_tokenizers.ByteLevel()
+    tk.train_from_iterator(["plain text and <html> code"] * 50, trainers.BpeTrainer(vocab_size=300, special_tokens=N.SPECIALS))
+    tk.save(os.path.join(run, "tokenizer.json"))
+    seen = []
+    def fake(src, skip=0, seed=0, provenance=None):
+        for i in range(skip, 10**6):
+            if src == "code" and i % 3 == 0:
+                continue                                   # filtered rows: read but not kept
+            if src == "code": seen.append(i)
+            yield i, f"{src} document number {i} " * 5
+    real, real_ok = N.web_stream, N.code_available
+    N.web_stream, N.code_available = fake, (lambda: True)
+    try:
+        N.prep(run, os.path.join(d, "cnsw_corpus"), 20_000, 300, log=lambda *a: None)
+        first = list(seen); seen.clear()
+        N.prep(run, os.path.join(d, "cnsw_corpus"), 400_000, 300, log=lambda *a: None)
+    finally:
+        N.web_stream, N.code_available = real, real_ok
+    assert seen and seen[0] > first[-1] and not set(seen) & set(first), (first[-3:], seen[:3])
+    sm = N.Sampler(run)
+    assert set(sm.sizes) >= {"wiki", "fwe", "code"}
+    counts = {}
+    for st in range(300):
+        x = sm.batch(st, 4, 8, {})
+    share = sm.sizes["code"] / (sm.sizes["wiki"] + sm.sizes["fwe"] + sm.sizes["code"])
+    assert 0.05 < share < 0.15, share
+    return f"code share of web tokens {share:.3f}; resumed at row {seen[0]} after {first[-1]}"
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

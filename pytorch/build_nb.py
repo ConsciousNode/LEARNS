@@ -1,7 +1,7 @@
 import nbformat as nbf, json
 mod = open("learns18.py").read(); ref = open("ref_v0017.py").read(); corpus = open("cnsw_cell.py").read()
 md = lambda s: nbf.v4.new_markdown_cell(s); code = lambda s: nbf.v4.new_code_cell(s)
-cells = [md("""# LEARNS v0.0018.2 — Colab / Kaggle, balanced ternary all the way down
+cells = [md("""# LEARNS v0.0018.4 — Colab / Kaggle, balanced ternary all the way down
 **ConsciousNode SoftWorks · MIT.** Same LEARNS cell as v0.0017 (proven identical to float64 precision), rebuilt to use the hardware properly, plus a clean SFT set.
 
 **What's new**
@@ -27,6 +27,20 @@ NB_START = time.time()   # the session clock starts here; training stops in time
 
 IN_COLAB = "google.colab" in sys.modules or os.path.exists("/content")
 IN_KAGGLE = os.path.exists("/kaggle/working")
+
+# The Stack (code: HTML, CSS, JavaScript, Python) is gated. Accept its terms on Hugging Face, then store your token as
+# a secret named HF_TOKEN (Kaggle: Add-ons -> Secrets; Colab: the key icon). Without it, prep runs without code.
+if not os.environ.get("HF_TOKEN"):
+    try:
+        if IN_KAGGLE:
+            from kaggle_secrets import UserSecretsClient
+            os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
+        elif IN_COLAB:
+            from google.colab import userdata
+            os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+    except Exception:
+        pass
+print("Hugging Face token for The Stack:", "found" if os.environ.get("HF_TOKEN") else "not set (no code data)")
 
 # ---- knobs -------------------------------------------------------------------------------
 SESSION_MINUTES = float(os.environ.get("LEARNS_MINUTES", 11.5 * 60 if IN_KAGGLE else 150))  # whole-session budget, counted from Cell 1 (Kaggle headless max 12 h); prep and autotune come out of it
