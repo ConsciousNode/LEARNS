@@ -32,6 +32,14 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.3 (2026-12-20): capped passes over the CNSW corpus; the audits train
+
+- **The corpus share no longer grows with the tier.** v0.0018.2 drew a fixed 15% of every batch (35% in the decay) from the CNSW corpus, which at the larger tiers meant reading it hundreds to thousands of times (~600 at 100m, ~3,000 at 500m): memorization, not learning. Now each run reads **Vols 1-3 at most 8 times and Vol 4 at most 32 times**, at every tier. The shares are worked out from the corpus size and the run's token target, and 40% of those reads still land in the final 20% (the decay) as before. Change the caps with `LEARNS_CNSW_PASSES="8,32"`.
+- **Vol 4 is read four times as often on purpose.** It holds the errata (Papers 124-128) and the five audit appendices: the studio's habit of checking its own work and saying plainly where it was wrong. We want the model to learn that habit, so it gets the most repetition.
+- **All of Vol 4 now trains.** The old split (kept from v0.0017 so BPB stayed comparable) held out the last 28% of Vol 4 for validation and testing, which was exactly where Paper 128 and the audit appendices sit. Validation is now every 40th paragraph of Vols 1-3, and the test set is Paper 129 alone, written under the Receipts Protocol and never trained on. BPB numbers are not comparable with v0.0017/v0.0018.2 runs.
+- The first training session logs how many times this run will read each part (`[data] ...`), and the CSV records both shares per step. Prep rebuilds the CNSW token files once for the new split; the web data is untouched.
+- Tests: 11/11 plus the two-process ZeRO check. The new test checks that all of Vol 4 is in training (Paper 128 and Appendix E included), that Paper 129 is the only test text, that validation doesn't overlap training, and that every tier reads 8 / 32 times.
+
 ## v0.0018.2 (2026-12-20): ternary all the way down, five tiers, ZeRO-1
 
 - **The token embedding is ternary too** (`ternary_embed=True`, the default). The input lookup and the tied output head both use the ternary matrix, so every weight matrix LEARNS trains is balanced ternary. RMSNorm/LayerNorm gains, biases and the rotation angles stay as small float vectors (one number per channel, not matrices).

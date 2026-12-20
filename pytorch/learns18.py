@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.2"
+VERSION = "0.0018.3"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -224,14 +224,34 @@ def n_params(m):
     return sum(p.numel() for p in m.parameters())
 
 # ----------------------------------------------------------------------------------------------- tokenizer + data
+CNSW_PASSES = (8, 32)   # v0.0018.3: most times a run reads Vols 1-3, and Vol 4, whatever the tier (LEARNS_CNSW_PASSES="8,32")
+VAL_EVERY = 40          # every 40th paragraph of Vols 1-3 is held out as validation
+
 def corpus_texts(corpus_dir):
+    """v0.0018.3 split. All of Vol 4 (The Tally: Papers 100-128, the errata 124-128 and the five audit appendices)
+    trains, so the model learns the audit culture. Validation is every 40th paragraph of Vols 1-3; the test set is
+    Paper 129, written under the Receipts Protocol and never trained on. Returns (vols 1-3 train, vol 4, val, test)."""
     b = {os.path.basename(f): open(f, encoding="utf-8").read() for f in glob.glob(os.path.join(corpus_dir, "*.txt"))}
-    v4 = b["vol4_tally.txt"].split("\n\n")
-    i_val, i_test = int(len(v4) * 0.72), int(len(v4) * 0.86)   # same split as v0.0017: comparable BPB
-    train = [b["vol1_chakram.txt"], b["vol2_spiral.txt"], b["vol3_drill.txt"], "\n\n".join(v4[:i_val])]
-    val = "\n\n".join(v4[i_val:i_test])
-    test = "\n\n".join(v4[i_test:]) + "\n\n" + b["paper129_still_no_buts.txt"]
-    return train, val, test
+    train13, val = [], []
+    for v in ("vol1_chakram.txt", "vol2_spiral.txt", "vol3_drill.txt"):
+        paras = b[v].split("\n\n")
+        train13.append("\n\n".join(p for i, p in enumerate(paras) if i % VAL_EVERY != VAL_EVERY // 2))
+        val += [p for i, p in enumerate(paras) if i % VAL_EVERY == VAL_EVERY // 2]
+    return train13, [b["vol4_tally.txt"]], "\n\n".join(val), b["paper129_still_no_buts.txt"]
+
+def cnsw_weights(tokens, total, sizes, passes=None):
+    """Share of each batch drawn from Vols 1-3 ("cnsw") and Vol 4 ("cnsw4"), set so a whole run reads each at most
+    `passes` times. 60% of the passes land in the first 80% of training, 40% in the final 20% (the decay), keeping
+    v0.0017's heavier CNSW cooldown. Each share is capped (15% / 35%) so small tiers stay mostly web text."""
+    if passes is None:
+        passes = tuple(int(x) for x in os.environ.get("LEARNS_CNSW_PASSES", "%d,%d" % CNSW_PASSES).split(","))
+    late = tokens >= 0.8 * total
+    frac, span, cap = (0.4, 0.2, 0.35) if late else (0.6, 0.8, 0.15)
+    w = {s: p * frac * sizes.get(s, 0) / max(1, span * total) for s, p in zip(("cnsw", "cnsw4"), passes)}
+    t = sum(w.values())
+    if t > cap:
+        w = {k: v * cap / t for k, v in w.items()}
+    return w
 
 def web_stream(source, skip=0, seed=0):
     from datasets import load_dataset
@@ -282,15 +302,20 @@ def prep(run, corpus_dir, budget, vocab_size, log=print):
     log(f"tokenizer: vocab {tok.get_vocab_size()} | lossless on unicode samples: {lossless_check(tok)}")
     eos = tok.token_to_id("<|eos|>")
     data = os.path.join(run, "data"); os.makedirs(data, exist_ok=True)
-    train, val, test = corpus_texts(corpus_dir)
-    if not os.path.exists(os.path.join(data, "cnsw.bin")):
-        ids = []
-        for d in train:
-            for p in d.split("\n\n"):
-                if p.strip():
-                    ids += tok.encode(p).ids + [eos]
-        _append(os.path.join(data, "cnsw.bin"), ids)
+    train13, train4, val, test = corpus_texts(corpus_dir)
+    split_p = os.path.join(data, "cnsw_split.json")
+    if not os.path.exists(split_p) or json.load(open(split_p)).get("split") != "v0.0018.3":
+        for name, docs in (("cnsw", train13), ("cnsw4", train4)):          # (re)built for the v0.0018.3 split
+            ids = []
+            for d in docs:
+                for p in d.split("\n\n"):
+                    if p.strip():
+                        ids += tok.encode(p).ids + [eos]
+            if os.path.exists(os.path.join(data, f"{name}.bin")): os.remove(os.path.join(data, f"{name}.bin"))
+            _append(os.path.join(data, f"{name}.bin"), ids)
         json.dump({"val": val, "test": test}, open(os.path.join(data, "cnsw_eval.json"), "w"))
+        json.dump({"split": "v0.0018.3", "val": f"every {VAL_EVERY}th paragraph of Vols 1-3", "test": "Paper 129",
+                   "train": "Vols 1-3 (rest) as cnsw, all of Vol 4 as cnsw4"}, open(split_p, "w"), indent=1)
     prog_p = os.path.join(data, "progress.json")
     prog = json.load(open(prog_p)) if os.path.exists(prog_p) else {"wiki": [0, 0], "fwe": [0, 0]}  # [docs, tokens]
     for src in ("wiki", "fwe"):
@@ -318,7 +343,7 @@ def prep(run, corpus_dir, budget, vocab_size, log=print):
                     break
         if batch and have < target:
             flush()
-    sizes = {s: os.path.getsize(os.path.join(data, f"{s}.bin")) // 2 for s in ("cnsw", "wiki", "fwe") if os.path.exists(os.path.join(data, f"{s}.bin"))}
+    sizes = {s: os.path.getsize(os.path.join(data, f"{s}.bin")) // 2 for s in ("cnsw", "cnsw4", "wiki", "fwe") if os.path.exists(os.path.join(data, f"{s}.bin"))}
     log("token files:", {k: f"{v/1e6:.1f}M" for k, v in sizes.items()})
     return sizes
 
@@ -327,14 +352,22 @@ class Sampler:
     def __init__(self, run, seed=0, rank=0):
         d = os.path.join(run, "data")
         self.mm = {s: np.memmap(os.path.join(d, f"{s}.bin"), dtype=np.uint16, mode="r")
-                   for s in ("cnsw", "wiki", "fwe") if os.path.exists(os.path.join(d, f"{s}.bin"))}
+                   for s in ("cnsw", "cnsw4", "wiki", "fwe") if os.path.exists(os.path.join(d, f"{s}.bin"))}
+        self.sizes = {s: len(m) for s, m in self.mm.items()}
         self.seed, self.rank = seed, rank
-    def batch(self, step, B, n, cnsw_w):
+    def batch(self, step, B, n, weights):
+        """weights: {"cnsw": share, "cnsw4": share}; the rest of the batch is web text, split evenly."""
         rng = np.random.default_rng([self.seed, self.rank, step])
         web = [s for s in ("wiki", "fwe") if s in self.mm]
+        named = [(s, w) for s, w in weights.items() if s in self.mm and w > 0]
         out = np.empty((B, n), dtype=np.int64)
         for i in range(B):
-            src = "cnsw" if (rng.random() < cnsw_w or not web) else web[rng.integers(len(web))]
+            r, src = rng.random(), None
+            for s, w in named:
+                if r < w: src = s; break
+                r -= w
+            if src is None:
+                src = web[rng.integers(len(web))] if web else named[0][0]
             m = self.mm[src]
             o = rng.integers(0, len(m) - n - 1)
             out[i] = m[o:o + n]
@@ -535,15 +568,21 @@ def train(args):
     t_start, last_ckpt, last_log, tok_log = time.time(), time.time(), time.time(), tokens
     csv = os.path.join(run, "train_log.csv")
     if rank == 0 and not os.path.exists(csv):
-        open(csv, "w").write("step,tokens,loss,lr,cnsw_weight,tokens_per_s,val_bpb,elapsed_s\n")
+        open(csv, "w").write("step,tokens,loss,lr,cnsw_vol123/vol4,tokens_per_s,val_bpb,elapsed_s\n")
     log(f"[train] {world} x {dev.type} | batch {B}/proc x seq {n} (chunks of {C}) = {tok_per_step:,} tokens/step | amp {dt} | compile {T.get('compile')} | target {total/1e6:.0f}M tokens, session budget {args.minutes} min")
+    if rank == 0:
+        e, l = cnsw_weights(0, total, sampler.sizes), cnsw_weights(total, total, sampler.sizes)
+        for src, label in (("cnsw", "Vols 1-3"), ("cnsw4", "Vol 4 (audits, errata)")):
+            reads = (e.get(src, 0) * 0.8 + l.get(src, 0) * 0.2) * total / max(1, sampler.sizes.get(src, 1))
+            log(f"[data] {label}: {sampler.sizes.get(src, 0)/1e6:.2f}M tokens, share {e.get(src, 0):.2%} then {l.get(src, 0):.2%} in the decay, read ~{reads:.1f} times this run")
     stop = False
     while tokens < total and not stop:
         lr = lr_at(tokens, total, P["lr"])
-        cnsw_w = 0.15 if tokens < 0.8 * total else 0.35            # CNSW cooldown during the decay, as in v0.0017
+        cw = cnsw_weights(tokens, total, sampler.sizes)              # capped passes; Vol 4 (audits, errata) read more
+        cnsw_w = f"{cw.get('cnsw', 0):.4f}/{cw.get('cnsw4', 0):.4f}"
         for g in opt.param_groups: g["lr"] = lr
         opt.zero_grad(set_to_none=True)
-        x = sampler.batch(step, B, n + 1, cnsw_w).to(dev, non_blocking=True)
+        x = sampler.batch(step, B, n + 1, cw).to(dev, non_blocking=True)
         loss = tbptt_step(model, dmodel, x, C, dt, scaler)
         if scaler: scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -571,7 +610,7 @@ def train(args):
             log(f"[ckpt] saved at step {step}")
     if rank == 0:
         tb = eval_bpb(model, tok, ev["test"], dev, dt)
-        log(f"[done] {tokens/1e6:.1f}M / {total/1e6:.0f}M tokens | held-out TEST BPB (Vol 4 tail + Paper 129): {tb:.4f}")
+        log(f"[done] {tokens/1e6:.1f}M / {total/1e6:.0f}M tokens | held-out TEST BPB (Paper 129): {tb:.4f}")
         json.dump({"step": step, "tokens": tokens, "test_bpb": tb, "time": time.strftime("%Y-%m-%d %H:%M")},
                   open(os.path.join(run, "last_session.json"), "w"))
     if ddp:
@@ -669,7 +708,7 @@ def sft(args):
         xs = torch.full((B, n + 1), pad, dtype=torch.long); ms = torch.zeros((B, n + 1))
         for i in range(B):
             if i % 4 == 3:                                          # mix in plain text, loss on all of it
-                xs[i] = sampler.batch(step * B + i, 1, n + 1, 0.3)[0]; ms[i] = 1
+                xs[i] = sampler.batch(step * B + i, 1, n + 1, {"cnsw": 0.15, "cnsw4": 0.15})[0]; ms[i] = 1
             else:
                 t, m = enc[rng.randrange(len(enc))]
                 xs[i, :len(t)] = torch.tensor(t); ms[i, :len(m)] = torch.tensor(m, dtype=torch.float)

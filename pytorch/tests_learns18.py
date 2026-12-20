@@ -1,5 +1,5 @@
 """Tests for LEARNS v0.0018. Each test can fail (positive controls included)."""
-import torch, math, sys
+import torch, math, sys, os
 import torch.nn.functional as F
 torch.set_default_dtype(torch.float64)
 import ref_v0017 as R
@@ -163,6 +163,37 @@ def test_tiers():
         got[k] = round(n / 1e6, 1)
         assert 0.85 * target < n < 1.1 * target, (k, n)
     return got
+
+
+def test_corpus_split_and_pass_caps():
+    """v0.0018.3: all of Vol 4 trains (audits and errata included), Paper 129 is the only test text, validation is
+    disjoint from training, and a run reads each part about as many times as its cap, at every tier."""
+    import tempfile
+    d = tempfile.mkdtemp(); sys.path.insert(0, d)
+    cwd = os.getcwd(); os.chdir(d)
+    try:
+        exec(open(os.path.join(cwd, "cnsw_cell.py")).read(), {})
+    finally:
+        os.chdir(cwd)
+    tr13, tr4, val, test = N.corpus_texts(os.path.join(d, "cnsw_corpus"))
+    v4 = open(os.path.join(d, "cnsw_corpus", "vol4_tally.txt"), encoding="utf-8").read()
+    assert tr4 == [v4] and "Appendix E" in tr4[0] and "Paper 128" in tr4[0]
+    p129 = open(os.path.join(d, "cnsw_corpus", "paper129_still_no_buts.txt"), encoding="utf-8").read()
+    assert test == p129 and p129[:2000] not in "".join(tr13) + v4
+    train_paras = set(p for doc in tr13 for p in doc.split("\n\n") if len(p) > 200)
+    val_paras = [p for p in val.split("\n\n") if len(p) > 200]
+    leaked = sum(p in train_paras for p in val_paras)
+    assert leaked <= 0.02 * len(val_paras), leaked          # only verbatim-repeated paragraphs may coincide
+    sizes = {"cnsw": 520_000, "cnsw4": 140_000}
+    reads = {}
+    for tier in ("10m", "30m", "100m", "250m", "500m"):
+        total = N.PRESETS[tier]["train_tokens"]
+        e, l = N.cnsw_weights(0, total, sizes), N.cnsw_weights(total, total, sizes)
+        r = {s: (e[s] * 0.8 + l[s] * 0.2) * total / sizes[s] for s in sizes}
+        assert r["cnsw"] <= 8.01 and r["cnsw4"] <= 32.01, (tier, r)
+        assert abs(r["cnsw4"] / r["cnsw"] - 4) < 0.01, (tier, r)     # Vol 4 always read 4x as often
+        reads[tier] = f"{r['cnsw']:.1f}/{r['cnsw4']:.1f}"
+    return f"val leak {leaked}/{len(val_paras)} | reads vols1-3/vol4: {reads}"
 
 
 if __name__ == "__main__":

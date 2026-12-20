@@ -11170,9 +11170,10 @@ vol2 = _bundle["vol2_spiral.txt"]
 vol3 = _bundle["vol3_drill.txt"]
 vol4 = _bundle["vol4_tally.txt"]
 p129 = _bundle["paper129_still_no_buts.txt"]
-v4_paras = vol4.split("\n\n")
-i_val, i_test = int(len(v4_paras) * 0.72), int(len(v4_paras) * 0.86)
-cnsw_train_docs = [vol1, vol2, vol3, "\n\n".join(v4_paras[:i_val])]
-cnsw_val_text   = "\n\n".join(v4_paras[i_val:i_test])
-cnsw_test_text  = "\n\n".join(v4_paras[i_test:]) + "\n\n" + p129
-print(f"Unpacked ALL 5 CNSW volumes directly from notebook! Train: {sum(len(d.encode()) for d in cnsw_train_docs):,} B | Val: {len(cnsw_val_text.encode()):,} B | Test (incl. Paper 129): {len(cnsw_test_text.encode()):,} B")
+# v0.0018.3 split (same as learns18.corpus_texts): all of Vol 4 trains; every 40th paragraph of Vols 1-3 is
+# validation; Paper 129 is the test set.
+_v123 = [vol1, vol2, vol3]
+cnsw_train_docs = ["\n\n".join(p for i, p in enumerate(v.split("\n\n")) if i % 40 != 20) for v in _v123] + [vol4]
+cnsw_val_text   = "\n\n".join(p for v in _v123 for i, p in enumerate(v.split("\n\n")) if i % 40 == 20)
+cnsw_test_text  = p129
+print(f"Unpacked the CNSW corpus (Vols 1-4 + Paper 129). Train: {sum(len(d.encode()) for d in cnsw_train_docs):,} B (Vol 4 whole) | Val: {len(cnsw_val_text.encode()):,} B | Test (Paper 129): {len(cnsw_test_text.encode()):,} B")
