@@ -32,6 +32,12 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.10 (2026-12-21): the critter set no longer re-reads Wikipedia
+
+- Found while watching the first Kaggle prep: the "wiki" source and the "nature" (critter) source both stream the same English Wikipedia dump from its first row. So every critter article inside the stretch the wiki source took was read twice, once as Wikipedia and once as critter data: an extra, unplanned weighting on those articles.
+- **Kept, not hidden:** the 16k prep made with v0.0018.9 (the first one, Dec 21 2026) has this overlap, and Kham decided to keep it (the critter emphasis was wanted anyway, and restarting would have cost an hour of prep). Models trained on that prep say so on their cards.
+- **Fixed for every prep from now on:** the nature source skips the English rows the wiki source already took (`en_taken`). Simple English Wikipedia is untouched. New test `test_nature_skips_wiki_rows`, with a no-skip control. 14/14 + the ZeRO check.
+
 ## v0.0018.9 (2026-12-21): first Kaggle prep crashed, fixed
 
 - The first prep session on Kaggle stopped 24 s in: `train_tokenizer` still unpacked the corpus into 3 parts, but since v0.0018.3 it has 4 (Vols 1-3, Vol 4, validation, test). No test caught it because every test handed prep a ready-made tokenizer. Fixed: the tokenizer trains on Vols 1-3 and Vol 4 (never on the validation or test text).

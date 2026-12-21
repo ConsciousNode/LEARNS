@@ -1,7 +1,7 @@
 import nbformat as nbf, json
 mod = open("learns18.py").read(); ref = open("ref_v0017.py").read(); corpus = open("cnsw_cell.py").read()
 md = lambda s: nbf.v4.new_markdown_cell(s); code = lambda s: nbf.v4.new_code_cell(s)
-cells = [md("""# LEARNS v0.0018.9 — Colab / Kaggle, balanced ternary all the way down
+cells = [md("""# LEARNS v0.0018.10 — Colab / Kaggle, balanced ternary all the way down
 **ConsciousNode SoftWorks · MIT.** Same LEARNS cell as v0.0017 (proven identical to float64 precision), rebuilt to use the hardware properly, plus a clean SFT set.
 
 **What's new**

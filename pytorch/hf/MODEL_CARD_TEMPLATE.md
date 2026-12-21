@@ -61,6 +61,8 @@ Every source, its license, and what we did to it. **No model-generated text is u
 | oasst2 (chat tuning) | Apache-2.0 | — | Human-written; best-ranked reply per turn. |
 | Dolly-15k (chat tuning) | CC BY-SA 3.0 | — | Human-written. |
 
+**Data notes:** {{DATA_NOTES — e.g. for preps made with v0.0018.9: the critter set re-read the English Wikipedia articles the Wikipedia source had already taken, so those critter articles appear twice (kept on purpose, see the LEARNS README, v0.0018.10).}}
+
 ## Results
 
 Measured by the eval cell in the training notebook. Lower loss is better.

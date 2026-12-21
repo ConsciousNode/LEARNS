@@ -218,7 +218,7 @@ def test_code_filters_and_mix():
     tk.train_from_iterator(["plain text and <html> code"] * 50, trainers.BpeTrainer(vocab_size=300, special_tokens=N.SPECIALS))
     tk.save(os.path.join(run, "tokenizer.json"))
     seen = []
-    def fake(src, skip=0, seed=0, provenance=None):
+    def fake(src, skip=0, seed=0, provenance=None, en_taken=0):
         for i in range(skip, 10**6):
             if src == "code" and i % 3 == 0:
                 continue                                   # filtered rows: read but not kept
@@ -270,7 +270,7 @@ def test_prep_from_scratch():
     run = tempfile.mkdtemp(); d = tempfile.mkdtemp(); cwd = os.getcwd(); os.chdir(d)
     try: exec(open(os.path.join(cwd, "cnsw_cell.py")).read(), {})
     finally: os.chdir(cwd)
-    def fake(src, skip=0, seed=0, provenance=None):
+    def fake(src, skip=0, seed=0, provenance=None, en_taken=0):
         for i in range(skip, 10**6):
             yield i, f"The {src} article number {i} talks about foxes, oaks and <div>code</div>. " * 4
     real, real_ok = N.web_stream, N.code_available
@@ -285,6 +285,29 @@ def test_prep_from_scratch():
     assert set(sizes) >= {"cnsw", "cnsw4", "wiki", "fwe", "nature", "code"}, sizes
     test_text = J.load(open(os.path.join(run, "data", "cnsw_eval.json")))["test"]
     return f"tokenizer {tok.get_vocab_size()} (lossless), files {sorted(sizes)}, test text {len(test_text):,} chars"
+
+
+def test_nature_skips_wiki_rows():
+    """v0.0018.10: the nature source must not re-take English Wikipedia rows the wiki source already read."""
+    import sys, types
+    critter = "The fox and the oak: species habitat, predator, mammal, forest, plant, leaf. " * 60
+    en_rows = [{"text": f"[en {j}] " + critter} for j in range(30)]
+    simple_rows = [{"text": f"[simple {j}] " + critter} for j in range(10)]
+    fake = types.ModuleType("datasets")
+    fake.load_dataset = lambda name, cfg=None, **kw: iter(en_rows if cfg and cfg.endswith(".en") else simple_rows)
+    real = sys.modules.get("datasets"); sys.modules["datasets"] = fake
+    try:
+        assert N.is_nature(en_rows[0]["text"], 2500), "fixture must count as a nature article"
+        took = [t for _, t in N.web_stream("nature", en_taken=12)]
+        base = [t for _, t in N.web_stream("nature")]
+    finally:
+        if real is not None: sys.modules["datasets"] = real
+        else: sys.modules.pop("datasets")
+    en_took = [int(t.split()[1].rstrip("]")) for t in took if t.startswith("[en")]
+    assert en_took and min(en_took) >= 12, en_took
+    assert sum(t.startswith("[simple") for t in took) == 10          # Simple English is never skipped
+    assert len([t for t in base if t.startswith("[en")]) == 30       # control: without en_taken every row is taken
+    return f"en rows taken start at {min(en_took)} (wiki took 12); simple untouched; control takes all 30"
 
 
 if __name__ == "__main__":

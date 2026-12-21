@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.9"
+VERSION = "0.0018.10"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -293,7 +293,7 @@ def _clean_code(row):
         return None
     return _EMAIL[1].sub("<IP>", _EMAIL[0].sub("<EMAIL>", t))   # The Stack's card warns PII redaction is unfinished
 
-def web_stream(source, skip=0, seed=0, provenance=None):
+def web_stream(source, skip=0, seed=0, provenance=None, en_taken=0):
     """Yields (index, text). For "code", interleaves the four languages and, if `provenance` is a file path,
     appends one JSON line per kept file (repo, path, licenses, hash) so every file can be attributed."""
     from datasets import load_dataset
@@ -324,7 +324,9 @@ def web_stream(source, skip=0, seed=0, provenance=None):
         # Two English Wikipedia rows, then one Simple English row (plain sentences: the register a kids' tool speaks in)
         en = iter(load_dataset("wikimedia/wikipedia", "20231101.en", split="train", streaming=True))
         simple = iter(load_dataset("wikimedia/wikipedia", "20231101.simple", split="train", streaming=True))
-        i, live = 0, {"en": en, "simple": simple}
+        # v0.0018.10: the "wiki" source reads the same English dump from its start, so English rows it already took
+        # (en_taken = its row count) are skipped here; before this, critter articles in that range were read twice.
+        i, n_en, live = 0, 0, {"en": en, "simple": simple}
         while live:
             for k in ("en", "en", "simple"):
                 if k not in live:
@@ -334,7 +336,11 @@ def web_stream(source, skip=0, seed=0, provenance=None):
                 except StopIteration:
                     live.pop(k); continue
                 idx = i; i += 1
+                if k == "en":
+                    n_en += 1
                 if idx < skip:
+                    continue
+                if k == "en" and n_en <= en_taken:
                     continue
                 if is_nature(row["text"], 2500 if k == "en" else 1200):
                     yield idx, row["text"]
@@ -425,7 +431,8 @@ def prep(run, corpus_dir, budget, vocab_size, log=print, deadline=None):
         if have >= target:
             continue
         t0, batch = time.time(), []
-        stream = web_stream(src, skip=docs, provenance=os.path.join(data, "code_provenance.jsonl") if src == "code" else None)
+        stream = web_stream(src, skip=docs, provenance=os.path.join(data, "code_provenance.jsonl") if src == "code" else None,
+                            en_taken=prog.get("wiki", [0, 0])[0] if src == "nature" else 0)
         def flush():
             nonlocal have, docs, last
             enc = tok.encode_batch(batch)
