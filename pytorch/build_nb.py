@@ -68,13 +68,17 @@ if IN_KAGGLE:
     RUN = "/kaggle/working/learns18_run"
     # v0.0018.11: search the whole input tree. Kaggle now mounts a notebook's output deeper than /kaggle/input/<name>/
     # (e.g. /kaggle/input/notebooks/<owner>/<name>/), and the old one-level glob found nothing.
-    prev = sorted(glob.glob("/kaggle/input/**/learns18_run/ckpt/model.safetensors", recursive=True), key=os.path.getmtime)
+    # v0.0018.14: look at fixed depths instead of "**": a recursive glob walked a session's ~8,000-file compile
+    # cache over Kaggle's network mount (53 s), and copying that cache file by file stalled session 2 for 30+ min.
+    def _inputs(rel):
+        return sorted((p for d in range(1, 5) for p in glob.glob("/kaggle/input/" + "*/" * d + rel)), key=os.path.getmtime)
+    prev = _inputs("learns18_run/ckpt/model.safetensors")
     # v0.0018.13: resume whenever a previous session's checkpoint is attached, also in notebooks that reuse a prep
     # (before, LEARNS_DATA_FROM switched resuming off and the next session would have started a fresh model).
     if prev and not os.path.exists(f"{RUN}/ckpt/model.safetensors"):
         _src = os.path.dirname(os.path.dirname(prev[-1]))
-        shutil.copytree(_src, RUN, dirs_exist_ok=True, ignore=shutil.ignore_patterns("data"))
-        print("Resuming from a previous Kaggle version:", _src)
+        shutil.copytree(_src, RUN, dirs_exist_ok=True, ignore=shutil.ignore_patterns("data", "inductor_cache"))
+        print("Resuming from a previous Kaggle version:", _src, f"({time.time() - NB_START:.0f} s)", flush=True)
 elif IN_COLAB:
     from google.colab import drive
     drive.mount("/content/drive")
@@ -87,7 +91,7 @@ if DATA_FROM and not os.path.exists(f"{RUN}/data/progress.json"):
     if src == "auto":
         # v0.0018.13: look for a finished prep (data/progress.json), not just a tokenizer: a training session's
         # output also holds tokenizer.json but no token files, and it's newer than the prep.
-        found = sorted(glob.glob("/kaggle/input/**/learns18_run/data/progress.json", recursive=True), key=os.path.getmtime)
+        found = _inputs("learns18_run/data/progress.json") if IN_KAGGLE else []
         src = os.path.dirname(os.path.dirname(found[-1])) if found else ""
     if src and os.path.exists(f"{src}/tokenizer.json") and os.path.exists(f"{src}/data/progress.json"):
         _h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
@@ -95,10 +99,10 @@ if DATA_FROM and not os.path.exists(f"{RUN}/data/progress.json"):
             raise SystemExit(f"The checkpoint's tokenizer and the prep's tokenizer ({src}) differ; they must be the same.")
         shutil.copy(f"{src}/tokenizer.json", RUN)
         shutil.copytree(f"{src}/data", f"{RUN}/data", dirs_exist_ok=True)
-        print("Reusing tokenizer and data from:", src)
+        print("Reusing tokenizer and data from:", src, f"({time.time() - NB_START:.0f} s)", flush=True)
     else:
         # v0.0018.11: stop instead of quietly re-prepping (that cost GPU time and, without a token, drops the code data).
-        seen = sorted(p for p in glob.glob("/kaggle/input/**", recursive=True) if p.count("/") <= 7)[:40]
+        seen = sorted(p for d in range(1, 5) for p in glob.glob("/kaggle/input/" + "*/" * d))[:40]
         raise SystemExit("LEARNS_DATA_FROM is set but no finished prep (learns18_run/data/progress.json) was found. "
                          "Add the prep version's output as an input, or clear LEARNS_DATA_FROM to prep here.\\n"
                          "What /kaggle/input holds:\\n  " + "\\n  ".join(seen))
@@ -220,7 +224,7 @@ md("## Cell 9 — Export (weights, tokenizer, config, logs, SFT manifest)"),
 code("""if PREP_ONLY:
     print("PREP_ONLY: skipped (data only this session)")
 else:
-    keep = ["ckpt", "sft_ckpt", "tokenizer.json", "preset.json", "tune.json", "inductor_cache", "train_log.csv", "last_session.json", "sft_manifest.json"]
+    keep = ["ckpt", "sft_ckpt", "tokenizer.json", "preset.json", "tune.json", "train_log.csv", "last_session.json", "sft_manifest.json"]
     exp = os.path.join(os.path.dirname(RUN), "learns18_export"); shutil.rmtree(exp, ignore_errors=True); os.makedirs(exp)
     for k in keep:
         s = os.path.join(RUN, k)

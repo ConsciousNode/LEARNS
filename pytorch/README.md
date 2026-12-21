@@ -49,6 +49,12 @@ On Hugging Face each tier is `ConsciousNode/LEARNS-<Name>` (e.g. `LEARNS-Plank`)
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.14 (2026-12-21): session 2 stalled copying the compile cache
+
+Plank session 2 sat in Cell 1 for 30+ minutes and was stopped by hand. A CPU-only diagnostic notebook (`ready/diag_inputs_cpu.ipynb`, no GPU quota) timed the attached inputs: big files read at 125–195 MB/s (the 1.2 GB checkpoint in under 10 s, the 3.8 GB prep in about 20 s), but session 1's `inductor_cache` holds ~8,000 small files in 823 folders, and over Kaggle's network mount just *listing* it took ~45–53 s. Copying it file by file was the stall. That cache never helped anyway (the training ranks recompiled regardless, an open issue since v0.0018.12).
+
+Fixes: inputs are found at fixed depths (no recursive `**` walk), the compile cache is neither copied in nor kept in the output, and Cell 1 prints a timestamp after each copy. Making the compile cache actually work stays an open hole.
+
 ## v0.0018.13 (2026-12-21): Plank session 1 stopped at step 500 — evaluation stalled the other GPU
 
 The first Plank session trained cleanly for 450 steps (29.5M tokens, loss 9.91 → 6.91, ~10.1k tok/s across both T4s, checkpoint saved at step 360), then died at step 500, the first validation step. Rank 0 ran `eval_bpb` with a batch of 1, but the compiled recurrence is built for the training shape (`dynamic=False`), so torch.compile started over (~40 min on a T4). Rank 1 waited at the next all-reduce, hit NCCL's 10-minute timeout, and the session ended.
