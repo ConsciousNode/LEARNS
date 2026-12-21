@@ -49,6 +49,17 @@ On Hugging Face each tier is `ConsciousNode/LEARNS-<Name>` (e.g. `LEARNS-Plank`)
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.13 (2026-12-21): Plank session 1 stopped at step 500 — evaluation stalled the other GPU
+
+The first Plank session trained cleanly for 450 steps (29.5M tokens, loss 9.91 → 6.91, ~10.1k tok/s across both T4s, checkpoint saved at step 360), then died at step 500, the first validation step. Rank 0 ran `eval_bpb` with a batch of 1, but the compiled recurrence is built for the training shape (`dynamic=False`), so torch.compile started over (~40 min on a T4). Rank 1 waited at the next all-reduce, hit NCCL's 10-minute timeout, and the session ended.
+
+Fixes:
+- `eval_bpb` now swaps in the plain (eager) recurrence while it evaluates and hands the compiled one back afterwards, even if evaluation fails. Same math; a few minutes for the 16 KB validation slice.
+- The process group gets a 2-hour timeout, since rank 0 evaluates and saves checkpoints alone while the other ranks wait.
+- New test: `test_eval_runs_eager`.
+
+The step-360 checkpoint is what the next session resumes from; steps 361–450 were lost (~5.9M tokens, about 10 minutes).
+
 ## v0.0018.12 (2026-12-21): first 2×T4 session — compile measured, then rank 0 ran out of memory
 
 - **Measured on Kaggle 2×T4 (100m, batch 64 per GPU):** eager 1,518 tokens/s per GPU; with `torch.compile` 5,336 tokens/s per GPU (3.5×). Compiling the recurrence took ~38 min on a T4.

@@ -310,6 +310,28 @@ def test_nature_skips_wiki_rows():
     return f"en rows taken start at {min(en_took)} (wiki took 12); simple untouched; control takes all 30"
 
 
+def test_eval_runs_eager():
+    """v0.0018.13: evaluation must use the plain recurrence (a compiled one recompiles for batch 1 and stalls DDP),
+    then hand the training step_fn back, even if evaluation fails."""
+    import torch
+    m = N.LEARNS(N.Config(vocab_size=97, dim=16, num_layers=2, head="tied"))
+    seen = []
+    def spy(*a, **k):
+        seen.append(1); return N._recurrence(*a, **k)
+    m.step_fn = spy
+    class Tok:
+        def encode(self, s):
+            return type("E", (), {"ids": [ord(c) % 97 for c in s]})()
+    b = N.eval_bpb(m, Tok(), "the fox and the oak " * 20, torch.device("cpu"), None, chunk=32)
+    assert b > 0 and not seen and m.step_fn is spy
+    m.step_fn = spy
+    try:
+        N.eval_bpb(m, None, "x", torch.device("cpu"), None)              # tok=None: fails inside
+    except AttributeError:
+        pass
+    assert m.step_fn is spy                                              # restored after a failure too
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

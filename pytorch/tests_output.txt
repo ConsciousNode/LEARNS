@@ -22,5 +22,8 @@ Unpacked the CNSW corpus (Vols 1-4 + Paper 129). Train: 2,632,322 B (Vol 4 whole
 
 PASS test_prep_from_scratch: tokenizer 2048 (lossless), files ['cnsw', 'cnsw4', 'code', 'fwe', 'nature', 'wiki'], test text 45,651 chars
 PASS test_nature_skips_wiki_rows: en rows taken start at 12 (wiki took 12); simple untouched; control takes all 30
+PASS test_eval_runs_eager: None
+[W1221 11:42:15.160711747 socket.cpp:764] [c10d] The client socket cannot be initialized to connect to [localhost]:29531 (errno: 97 - Address family not supported by protocol).
+[W1221 11:42:15.441584116 socket.cpp:764] [c10d] The client socket cannot be initialized to connect to [localhost]:29531 (errno: 97 - Address family not supported by protocol).
 ZeRO vs plain AdamW weights: 7.15e-07 | optimizer state: 3.73e-09 | control (lr x2): 6.40e-02
 PASS

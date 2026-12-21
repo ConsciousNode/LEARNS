@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.12"
+VERSION = "0.0018.13"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -492,6 +492,16 @@ class Sampler:
 # ----------------------------------------------------------------------------------------------- eval
 @torch.no_grad()
 def eval_bpb(model, tok, text, device, dtype, max_bytes=None, chunk=256):
+    # v0.0018.13: evaluate with the plain (eager) recurrence. The compiled one is built for the training batch
+    # shape (dynamic=False), so a batch of 1 here made torch.compile start over (~40 min on a T4), and under DDP
+    # the other GPU timed out waiting (Plank session 1 died this way at step 500).
+    fn, model.step_fn = model.step_fn, _recurrence
+    try:
+        return _eval_bpb(model, tok, text, device, dtype, max_bytes, chunk)
+    finally:
+        model.step_fn = fn
+
+def _eval_bpb(model, tok, text, device, dtype, max_bytes=None, chunk=256):
     model.eval()
     sub = text if max_bytes is None else text.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
     ids = tok.encode(sub).ids
@@ -634,7 +644,8 @@ def train(args):
     else:
         dev = torch.device("cpu")
     if ddp:
-        dist.init_process_group("nccl" if dev.type == "cuda" else "gloo")
+        import datetime   # v0.0018.13: rank 0 evaluates and saves alone; give the other ranks 2 h of patience, not 10 min
+        dist.init_process_group("nccl" if dev.type == "cuda" else "gloo", timeout=datetime.timedelta(hours=2))
     log = (lambda *a: print(*a, flush=True)) if rank == 0 else (lambda *a: None)
     run = args.run
     P = json.load(open(os.path.join(run, "preset.json")))
