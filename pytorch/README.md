@@ -36,6 +36,7 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 
 - Found while watching the first Kaggle prep: the "wiki" source and the "nature" (critter) source both stream the same English Wikipedia dump from its first row. So every critter article inside the stretch the wiki source took was read twice, once as Wikipedia and once as critter data: an extra, unplanned weighting on those articles.
 - **Kept, not hidden:** the 16k prep made with v0.0018.9 (the first one, Dec 21 2026) has this overlap, and Kham decided to keep it (the critter emphasis was wanted anyway, and restarting would have cost an hour of prep). Models trained on that prep say so on their cards.
+- **What the first 16k prep actually made** (Kaggle CPU, 4 cores, 84 min, finished cleanly): wiki 800.1M, FineWeb-Edu 800.1M, code 200.2M (all four The Stack folders worked), CNSW 0.5M + Vol 4 0.2M, and critters **74.1M**, not 200M. The critter filter read to the end of both Wikipedia dumps: that's every article in them that passes it. So critters are ~4% of the web data, not 10%, and the 100m's 2B training tokens are drawn from 1.87B prepared ones.
 - **Fixed for every prep from now on:** the nature source skips the English rows the wiki source already took (`en_taken`). Simple English Wikipedia is untouched. New test `test_nature_skips_wiki_rows`, with a no-skip control. 14/14 + the ZeRO check.
 
 ## v0.0018.9 (2026-12-21): first Kaggle prep crashed, fixed
