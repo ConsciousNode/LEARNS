@@ -1,7 +1,7 @@
 import nbformat as nbf, json
 mod = open("learns18.py").read(); ref = open("ref_v0017.py").read(); corpus = open("cnsw_cell.py").read()
 md = lambda s: nbf.v4.new_markdown_cell(s); code = lambda s: nbf.v4.new_code_cell(s)
-cells = [md("""# LEARNS v0.0018.10 — Colab / Kaggle, balanced ternary all the way down
+cells = [md("""# LEARNS v0.0018.11 — Colab / Kaggle, balanced ternary all the way down
 **ConsciousNode SoftWorks · MIT.** Same LEARNS cell as v0.0017 (proven identical to float64 precision), rebuilt to use the hardware properly, plus a clean SFT set.
 
 **What's new**
@@ -66,7 +66,9 @@ DATA_FROM = os.environ.get("LEARNS_DATA_FROM", "")
 
 if IN_KAGGLE:
     RUN = "/kaggle/working/learns18_run"
-    prev = sorted(glob.glob("/kaggle/input/*/learns18_run/ckpt/model.safetensors"))
+    # v0.0018.11: search the whole input tree. Kaggle now mounts a notebook's output deeper than /kaggle/input/<name>/
+    # (e.g. /kaggle/input/notebooks/<owner>/<name>/), and the old one-level glob found nothing.
+    prev = sorted(glob.glob("/kaggle/input/**/learns18_run/ckpt/model.safetensors", recursive=True), key=os.path.getmtime)
     if prev and not DATA_FROM and not os.path.exists(f"{RUN}/ckpt/model.safetensors"):
         shutil.copytree(os.path.dirname(os.path.dirname(prev[-1])), RUN, dirs_exist_ok=True)
         print("Resuming from a previous Kaggle version:", os.path.dirname(os.path.dirname(prev[-1])))
@@ -80,14 +82,18 @@ os.makedirs(RUN, exist_ok=True)
 if DATA_FROM and not os.path.exists(f"{RUN}/tokenizer.json"):
     src = DATA_FROM
     if src == "auto":
-        found = sorted(glob.glob("/kaggle/input/*/learns18_run/tokenizer.json"))
+        found = sorted(glob.glob("/kaggle/input/**/learns18_run/tokenizer.json", recursive=True), key=os.path.getmtime)
         src = os.path.dirname(found[-1]) if found else ""
     if src and os.path.exists(f"{src}/tokenizer.json"):
         shutil.copy(f"{src}/tokenizer.json", RUN)
         shutil.copytree(f"{src}/data", f"{RUN}/data", dirs_exist_ok=True)
         print("Reusing tokenizer and data (no checkpoint) from:", src)
     else:
-        print("LEARNS_DATA_FROM is set but no prepared run was found there; prep will build its own.")
+        # v0.0018.11: stop instead of quietly re-prepping (that cost GPU time and, without a token, drops the code data).
+        seen = sorted(p for p in glob.glob("/kaggle/input/**", recursive=True) if p.count("/") <= 7)[:40]
+        raise SystemExit("LEARNS_DATA_FROM is set but no prepared run (learns18_run/tokenizer.json) was found. "
+                         "Add the prep version's output as an input, or clear LEARNS_DATA_FROM to prep here.\\n"
+                         "What /kaggle/input holds:\\n  " + "\\n  ".join(seen))
 print("Run folder:", RUN)"""),
 md("## Cell 2 — The complete CNSW corpus (fetched from the LEARNS repo at a pinned commit, hash-checked)"),
 code('# The CNSW corpus (Vols 1-4 + Paper 129) is ~1.2 MB, which is over Kaggle\'s 1 MB notebook limit, so it\'s fetched\n# from the LEARNS repo at a pinned commit and checked against its SHA-256 before running (v0.0018.8).\nimport hashlib, urllib.request\n_url = "https://raw.githubusercontent.com/ConsciousNode/LEARNS/a9a9025697d949fb14d17db7a6e26fb8db66e746/pytorch/cnsw_cell.py"\n_src = urllib.request.urlopen(_url, timeout=120).read()\nassert hashlib.sha256(_src).hexdigest() == "b423be1dadb468f1a7fab5cfc6fba89dba8c3b3ad683724a162fc06acb2910e1", "corpus file doesn\'t match the pinned hash"\nexec(compile(_src.decode("utf-8"), "cnsw_cell.py", "exec"))'),

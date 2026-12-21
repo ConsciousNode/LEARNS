@@ -32,6 +32,11 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.11 (2026-12-21): the training notebook couldn't find the prep
+
+- The first 100m training session on Kaggle (2×T4) said "no prepared run was found" and started preparing its own data, on GPU time and without The Stack (that session has no token). Kaggle now mounts a notebook's output deeper than `/kaggle/input/<name>/`, and the notebook only looked one level down. Stopped after ~3 minutes.
+- Fixed: the notebook searches the whole input tree for `learns18_run/`. And if `LEARNS_DATA_FROM` is set but nothing is found, it now **stops with an error** listing what the inputs hold, instead of quietly re-prepping.
+
 ## v0.0018.10 (2026-12-21): the critter set no longer re-reads Wikipedia
 
 - Found while watching the first Kaggle prep: the "wiki" source and the "nature" (critter) source both stream the same English Wikipedia dump from its first row. So every critter article inside the stretch the wiki source took was read twice, once as Wikipedia and once as critter data: an extra, unplanned weighting on those articles.
