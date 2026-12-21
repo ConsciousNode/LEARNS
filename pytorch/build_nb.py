@@ -1,7 +1,7 @@
 import nbformat as nbf, json
 mod = open("learns18.py").read(); ref = open("ref_v0017.py").read(); corpus = open("cnsw_cell.py").read()
 md = lambda s: nbf.v4.new_markdown_cell(s); code = lambda s: nbf.v4.new_code_cell(s)
-cells = [md("""# LEARNS v0.0018.7 — Colab / Kaggle, balanced ternary all the way down
+cells = [md("""# LEARNS v0.0018.8 — Colab / Kaggle, balanced ternary all the way down
 **ConsciousNode SoftWorks · MIT.** Same LEARNS cell as v0.0017 (proven identical to float64 precision), rebuilt to use the hardware properly, plus a clean SFT set.
 
 **What's new**
@@ -89,8 +89,8 @@ if DATA_FROM and not os.path.exists(f"{RUN}/tokenizer.json"):
     else:
         print("LEARNS_DATA_FROM is set but no prepared run was found there; prep will build its own.")
 print("Run folder:", RUN)"""),
-md("## Cell 2 — The complete CNSW corpus (embedded, unchanged from v0.0017)"),
-code(corpus),
+md("## Cell 2 — The complete CNSW corpus (fetched from the LEARNS repo at a pinned commit, hash-checked)"),
+code('# The CNSW corpus (Vols 1-4 + Paper 129) is ~1.2 MB, which is over Kaggle\'s 1 MB notebook limit, so it\'s fetched\n# from the LEARNS repo at a pinned commit and checked against its SHA-256 before running (v0.0018.8).\nimport hashlib, urllib.request\n_url = "https://raw.githubusercontent.com/ConsciousNode/LEARNS/a9a9025697d949fb14d17db7a6e26fb8db66e746/pytorch/cnsw_cell.py"\n_src = urllib.request.urlopen(_url, timeout=120).read()\nassert hashlib.sha256(_src).hexdigest() == "b423be1dadb468f1a7fab5cfc6fba89dba8c3b3ad683724a162fc06acb2910e1", "corpus file doesn\'t match the pinned hash"\nexec(compile(_src.decode("utf-8"), "cnsw_cell.py", "exec"))'),
 md("## Cell 3 — The LEARNS v0.0018 module\nWritten to `learns18.py` so `torchrun` can launch one process per GPU."),
 code("%%writefile learns18.py\n" + mod),
 code("""import importlib, learns18 as L

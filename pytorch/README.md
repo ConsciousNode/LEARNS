@@ -32,6 +32,11 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.8 (2026-12-21): under Kaggle's 1 MB notebook limit
+
+- Kaggle refused to commit the notebook ("kernel source must be less than 1 megabytes"): the embedded CNSW corpus alone was 1.18 MB. Cell 2 now downloads `cnsw_cell.py` from this repo at a pinned commit and checks its SHA-256 before running it, so the corpus is byte-for-byte the same and can't change underneath a run. The notebook is now 87 KB.
+- `ready/make_ready.py` rebuilds the two ready-to-import notebooks.
+
 ## v0.0018.7 (2026-12-21): settings you can edit on Kaggle, a clean prep-only session
 
 - **A SETTINGS block at the top of Cell 1.** Kaggle and Colab have nowhere to set environment variables, so the three that matter (`LEARNS_PRESET`, `LEARNS_PREP_ONLY`, `LEARNS_DATA_FROM`) are now edited right there.
