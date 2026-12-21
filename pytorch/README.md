@@ -26,6 +26,8 @@ Named for lumber, by size (not by grade: a small tier isn't a lesser one). Kham'
 | `500m` | **Timber** | 504.2M | 16,384 (shared) | 1536 × 22 | ~100 MB |
 | 1B+ | **Log Cabin** | — | — | — | — (not built; only if the curve says it's worth it) |
 
+**The living line (planned):** when LEARNS gets native senses (ElasticTOK for vision, SpikeVOX for audio, trained in from the start), that becomes a new lineage named for living trees by forestry growth stage, Kehai's pick: **Seedling** (10m), **Sapling** (30m), **Pole** (100m), **Crown** (250m), **Veteran** (500m), **Old Growth** (1B+). Lumber reads; the trees still standing see and hear.
+
 On Hugging Face each tier is `ConsciousNode/LEARNS-<Name>` (e.g. `LEARNS-Plank`), and every model repo ships with its **tokenizer** (`tokenizer.json`), its **preset** (`preset.json`) and the model card. The shared 16k tokenizer is also published once on its own, so anything built on one tier works with the others.
 
 ## What v0.0017's runs showed
