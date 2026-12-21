@@ -263,6 +263,30 @@ def test_nature_filter():
     return "keeps fox, oak, beagle; drops a species stub and a tax article"
 
 
+def test_prep_from_scratch():
+    """v0.0018.9: prep with no tokenizer yet, the way a first Kaggle session runs it (v0.0018.3 broke this path:
+    train_tokenizer still unpacked corpus_texts into 3 parts). Web sources are faked; everything else is real."""
+    import tempfile, json as J
+    run = tempfile.mkdtemp(); d = tempfile.mkdtemp(); cwd = os.getcwd(); os.chdir(d)
+    try: exec(open(os.path.join(cwd, "cnsw_cell.py")).read(), {})
+    finally: os.chdir(cwd)
+    def fake(src, skip=0, seed=0, provenance=None):
+        for i in range(skip, 10**6):
+            yield i, f"The {src} article number {i} talks about foxes, oaks and <div>code</div>. " * 4
+    real, real_ok = N.web_stream, N.code_available
+    N.web_stream, N.code_available = fake, (lambda: True)
+    try:
+        sizes = N.prep(run, os.path.join(d, "cnsw_corpus"), 200_000, 2048, log=lambda *a: None)
+    finally:
+        N.web_stream, N.code_available = real, real_ok
+    tok = N.load_tokenizer(os.path.join(run, "tokenizer.json"))
+    assert tok.get_vocab_size() == 2048, tok.get_vocab_size()
+    assert N.lossless_check(tok)
+    assert set(sizes) >= {"cnsw", "cnsw4", "wiki", "fwe", "nature", "code"}, sizes
+    test_text = J.load(open(os.path.join(run, "data", "cnsw_eval.json")))["test"]
+    return f"tokenizer {tok.get_vocab_size()} (lossless), files {sorted(sizes)}, test text {len(test_text):,} chars"
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

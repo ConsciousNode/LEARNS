@@ -32,6 +32,11 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.9 (2026-12-21): first Kaggle prep crashed, fixed
+
+- The first prep session on Kaggle stopped 24 s in: `train_tokenizer` still unpacked the corpus into 3 parts, but since v0.0018.3 it has 4 (Vols 1-3, Vol 4, validation, test). No test caught it because every test handed prep a ready-made tokenizer. Fixed: the tokenizer trains on Vols 1-3 and Vol 4 (never on the validation or test text).
+- New test `test_prep_from_scratch`: runs prep with no tokenizer yet, exactly like a first session (web sources faked), and checks the tokenizer size, that it's lossless, that all six token files exist and that Paper 129 is the test text. 13/13 + the ZeRO check.
+
 ## v0.0018.8 (2026-12-21): under Kaggle's 1 MB notebook limit
 
 - Kaggle refused to commit the notebook ("kernel source must be less than 1 megabytes"): the embedded CNSW corpus alone was 1.18 MB. Cell 2 now downloads `cnsw_cell.py` from this repo at a pinned commit and checks its SHA-256 before running it, so the corpus is byte-for-byte the same and can't change underneath a run. The notebook is now 87 KB.

@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.8"
+VERSION = "0.0018.9"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -363,7 +363,8 @@ def load_tokenizer(path):
 
 def train_tokenizer(run, vocab_size, corpus_dir, n_web_docs=4000):
     from tokenizers import Tokenizer, models, pre_tokenizers, decoders, trainers
-    train, _, _ = corpus_texts(corpus_dir)
+    train13, train4, _, _ = corpus_texts(corpus_dir)   # v0.0018.9: 4 parts since v0.0018.3 (the val/test texts stay out)
+    train = train13 + train4
     def it():
         yield from train
         srcs = ("wiki", "fwe", "nature", "code") if code_available() else ("wiki", "fwe", "nature")
