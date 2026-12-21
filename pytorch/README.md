@@ -13,6 +13,21 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 | `build_nb.py`, `cnsw_cell.py` | Rebuild the notebook from the module (`python3 build_nb.py`). |
 | `v0.0017/` | The two v0.0017 notebooks exactly as run, outputs included: Colab CPU (10.56M params, test BPB 3.0622) and Kaggle 2× T4 (125.66M params, resumed run, test BPB 3.4600). The baseline. |
 
+## The tier family, by name
+
+Named for lumber, by size (not by grade: a small tier isn't a lesser one). Kham's idea; the names can still change.
+
+| Tier | Name | Params | Vocabulary | Width × layers | Packed (ternary) |
+|---|---|---|---|---|---|
+| `10m` | **Shim** | 10.5M | 8,192 (its own) | 320 × 8 | ~2 MB |
+| `30m` | **Lath** | 30.0M | 16,384 (shared) | 448 × 12 | ~6 MB |
+| `100m` | **Plank** | 100.5M | 16,384 (shared) | 768 × 16 | ~20–25 MB |
+| `250m` | **Beam** | 252.5M | 16,384 (shared) | 1152 × 19 | ~50–60 MB |
+| `500m` | **Timber** | 504.2M | 16,384 (shared) | 1536 × 22 | ~100 MB |
+| 1B+ | **Log Cabin** | — | — | — | — (not built; only if the curve says it's worth it) |
+
+On Hugging Face each tier is `ConsciousNode/LEARNS-<Name>` (e.g. `LEARNS-Plank`), and every model repo ships with its **tokenizer** (`tokenizer.json`), its **preset** (`preset.json`) and the model card. The shared 16k tokenizer is also published once on its own, so anything built on one tier works with the others.
+
 ## What v0.0017's runs showed
 - **Data-starved:** one Kaggle run is about 3,072 tokens per step × 2,000 steps ≈ 6.1M tokens, against roughly 2.5B
   for a 126M model at 20 tokens per parameter (about 400× short). The CPU run is about 330× short. That's why the 10M model

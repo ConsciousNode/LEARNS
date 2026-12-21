@@ -1,6 +1,6 @@
 ---
 # Hugging Face model card template for the LEARNS tier family.
-# Copy to the tier's HF repo as README.md and fill every {{BLANK}}. Blanks left empty mean "not measured yet": say so, don't delete the row.
+# Copy to the tier's HF repo (ConsciousNode/LEARNS-<Name>: Shim, Lath, Plank, Beam, Timber) as README.md and fill every {{BLANK}}. Blanks left empty mean "not measured yet": say so, don't delete the row.
 license: mit
 language:
   - en
@@ -21,11 +21,11 @@ datasets:
   - OpenAssistant/oasst2
   - databricks/databricks-dolly-15k
 model-index:
-  - name: LEARNS-{{TIER}}
+  - name: LEARNS-{{NAME}}
     results: []   # filled from the eval cell's JSON once measured
 ---
 
-# LEARNS-{{TIER}}
+# LEARNS-{{NAME}} ({{TIER}})
 
 **ConsciousNode SoftWorks** · MIT · LEARNS v{{VERSION}} · trained {{DATE}}
 
@@ -40,6 +40,7 @@ This is research, not a product. We publish it win or lose, with the numbers tha
 | Vocabulary | {{VOCAB}} (byte-level BPE, lossless) |
 | Context | recurrent; trained on {{SEQ_LEN}}-token windows in {{CHUNK_LEN}}-token chunks |
 | Packed size (ternary) | {{PACKED_MB}} MB |
+| Files | `model.safetensors`, `tokenizer.json` (byte-level BPE, needed to use the model), `preset.json` (shape), `train_log.csv` |
 | Training tokens | {{TOKENS}} |
 | Code | https://github.com/ConsciousNode/LEARNS (commit {{COMMIT}}) |
 
@@ -108,9 +109,9 @@ What we don't know yet, stated plainly:
 
 ```
 @misc{learns_{{TIER}},
-  title  = {LEARNS-{{TIER}}: a balanced-ternary small language model},
+  title  = {LEARNS-{{NAME}}: a balanced-ternary small language model},
   author = {Kizer, Khamerron (H) and Interim, Kehai and ConsciousNode SoftWorks},
   year   = {{YEAR}},
-  url    = {https://huggingface.co/ConsciousNode/LEARNS-{{TIER}}}
+  url    = {https://huggingface.co/ConsciousNode/LEARNS-{{NAME}}}
 }
 ```
