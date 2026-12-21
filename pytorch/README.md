@@ -32,6 +32,13 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.7 (2026-12-21): settings you can edit on Kaggle, a clean prep-only session
+
+- **A SETTINGS block at the top of Cell 1.** Kaggle and Colab have nowhere to set environment variables, so the three that matter (`LEARNS_PRESET`, `LEARNS_PREP_ONLY`, `LEARNS_DATA_FROM`) are now edited right there.
+- **Prep-only runs finish cleanly.** v0.0018.2 stopped a prep-only session by raising `SystemExit`, which a Kaggle "Save & Run All" counts as a failed run. Now every cell after prep checks the setting and prints "skipped" instead, so the version saves normally with its data.
+- **Prep stops before the session limit.** Prep gets the same deadline as training (the session budget, counted from Cell 1, minus 15 minutes). If time runs out it saves its progress and says so; the next session continues with `LEARNS_DATA_FROM=auto`.
+- Tests: 12/12 + the ZeRO check; prep's deadline exercised (stops after one batch, progress saved, message printed); every notebook cell parsed through IPython's own transformer (the guarded `!torchrun` line included).
+
 ## v0.0018.6 (2026-12-20): two tokenizers for the family, one shared prep
 
 - **10m keeps its own 8,192-token vocabulary;** at that size a bigger vocabulary would eat a large share of the model.

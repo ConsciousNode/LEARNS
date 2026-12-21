@@ -1,7 +1,7 @@
 import nbformat as nbf, json
 mod = open("learns18.py").read(); ref = open("ref_v0017.py").read(); corpus = open("cnsw_cell.py").read()
 md = lambda s: nbf.v4.new_markdown_cell(s); code = lambda s: nbf.v4.new_code_cell(s)
-cells = [md("""# LEARNS v0.0018.6 — Colab / Kaggle, balanced ternary all the way down
+cells = [md("""# LEARNS v0.0018.7 — Colab / Kaggle, balanced ternary all the way down
 **ConsciousNode SoftWorks · MIT.** Same LEARNS cell as v0.0017 (proven identical to float64 precision), rebuilt to use the hardware properly, plus a clean SFT set.
 
 **What's new**
@@ -21,6 +21,15 @@ cells = [md("""# LEARNS v0.0018.6 — Colab / Kaggle, balanced ternary all the w
 - Every session trains for `SESSION_MINUTES`, saves, and stops. Run it again to continue. The learning-rate schedule spans `TOTAL_TOKENS` across all sessions."""),
 md("## Cell 1 — Environment, hardware, run folder"),
 code("""import os, sys, json, glob, shutil, subprocess
+# ==== SETTINGS: edit here (Kaggle and Colab have no place to set environment variables) ====
+SETTINGS = {
+    "LEARNS_PRESET": "",      # "" = pick by hardware, or a tier: "10m", "30m", "100m", "250m", "500m"
+    "LEARNS_PREP_ONLY": "",   # "1" = only build tokenizer + data (run on CPU to save GPU quota), then skip the rest
+    "LEARNS_DATA_FROM": "",   # "auto" = reuse the tokenizer + data from a previous version added as input
+}
+for _k, _v in SETTINGS.items():
+    if _v: os.environ[_k] = _v
+# ===========================================================================================
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tokenizers<1", "datasets", "safetensors"], check=True)
 import torch, time
 NB_START = time.time()   # the session clock starts here; training stops in time for Kaggle's 12-hour limit
@@ -103,77 +112,96 @@ print("Hardware:", HW)
 print(f"Tier {PRESET}: {P} | AMP: {L.amp_dtype()} | processes: {N_PROC} | training target {TOTAL/1e6:.0f}M tokens")
 m = L.LEARNS(L.Config(**P)); print(f"Model: {L.n_params(m)/1e6:.2f}M parameters"); del m"""),
 md("## Cell 4 — Tokenizer + pre-tokenized data (resumable; skipped when already done)\nWikipedia (CC BY-SA) and FineWeb-Edu (ODC-BY) are streamed once and stored as uint16 token files in the run folder."),
-code("""L.prep(RUN, "cnsw_corpus", P["prep_tokens"], P["vocab_size"])"""),
+code("""L.prep(RUN, "cnsw_corpus", P["prep_tokens"], P["vocab_size"], deadline=NB_START + (SESSION_MINUTES - 15) * 60)"""),
 md("## Cell 5 — Autotune: batch size and torch.compile, by measured tokens/s\nOptional second cell: v0.0017 vs v0.0018 on this exact hardware."),
 code("""if PREP_ONLY:
-    raise SystemExit("PREP_ONLY: data is ready in the run folder. Save this version, then add its output as input to the GPU run.")
-if not os.path.exists(f"{RUN}/tune.json") or json.load(open(f"{RUN}/tune.json")).get("hw", {}).get("gpu") != HW.get("gpu"):
-    L.autotune(RUN, P)
+    print("PREP_ONLY: skipped (data only this session)")
 else:
-    print("Using saved tune:", json.load(open(f"{RUN}/tune.json")))"""),
+    if not os.path.exists(f"{RUN}/tune.json") or json.load(open(f"{RUN}/tune.json")).get("hw", {}).get("gpu") != HW.get("gpu"):
+        L.autotune(RUN, P)
+    else:
+        print("Using saved tune:", json.load(open(f"{RUN}/tune.json")))"""),
 code("%%writefile ref_v0017.py\n" + ref),
-code("""# OPTIONAL: v0.0017 (as it ran: bf16 autocast) vs v0.0018 (hardware-chosen AMP) — same size, same batch, one GPU
-import time, ref_v0017 as R, torch.nn.functional as F
-def _bench(model, B, dtype, steps=4):
-    dev = next(model.parameters()).device; ids = torch.randint(0, P["vocab_size"], (B, P["chunk_len"]), device=dev)
-    opt = torch.optim.AdamW(model.parameters(), 1e-4)
-    for i in range(steps + 1):
-        if i == 1:
-            torch.cuda.synchronize() if dev.type == "cuda" else None; t0 = time.time()
-        opt.zero_grad()
-        with torch.autocast(dev.type, dtype=dtype or torch.float32, enabled=dtype is not None):
-            out = model(ids)[0]; loss = F.cross_entropy(out.float().reshape(-1, out.size(-1)), ids.reshape(-1))
-        loss.backward(); opt.step()
-    torch.cuda.synchronize() if dev.type == "cuda" else None
-    return B * P["chunk_len"] * steps / (time.time() - t0)
-dev = torch.device("cuda" if torch.cuda.is_available() else "cpu"); B = json.load(open(f"{RUN}/tune.json"))["batch"]
-old = R.LEARNSForCausalLM(R.LEARNSConfig(vocab_size=P["vocab_size"], dim=P["dim"], num_layers=P["num_layers"], inner_fp=1)).to(dev)
-old_dt = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if dev.type == "cuda" else None
-a = _bench(old, B, old_dt); del old
-new = L.LEARNS(L.Config(**P)).to(dev); b = _bench(new, B, L.amp_dtype())
-print(f"batch {B}: v0.0017 {a:,.0f} tokens/s ({old_dt}) | v0.0018 {b:,.0f} tokens/s ({L.amp_dtype()}) | {b/a:.2f}x per GPU, before DDP and compile")"""),
-md("## Cell 6 — Pre-train (all GPUs, time-budgeted, resumes automatically)"),
-code("""TRAIN_MIN = max(1, SESSION_MINUTES - (time.time() - NB_START) / 60 - 10)   # what's left of the session, minus 10 min for the final save, eval and export
-print(f"Training for {TRAIN_MIN:.0f} minutes this session")
-!torchrun --standalone --nproc_per_node={N_PROC} learns18.py train --run "{RUN}" --total_tokens {TOTAL} --minutes {TRAIN_MIN} --ckpt_minutes 20"""),
-code("""import csv
-rows = list(csv.DictReader(open(f"{RUN}/train_log.csv")))
-try:
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(1, 2, figsize=(12, 3.5))
-    ax[0].plot([int(r["tokens"]) / 1e6 for r in rows], [float(r["loss"]) for r in rows]); ax[0].set_xlabel("M tokens"); ax[0].set_ylabel("train loss")
-    v = [(int(r["tokens"]) / 1e6, float(r["val_bpb"])) for r in rows if r["val_bpb"]]
-    if v: ax[1].plot(*zip(*v), "o-"); ax[1].set_xlabel("M tokens"); ax[1].set_ylabel("CNSW val bits/byte")
-    plt.show()
-except ImportError:
-    pass
-print(open(f"{RUN}/last_session.json").read())"""),
-md("## Cell 7 — Clean chat SFT (human-written, licensed, with provenance manifest)\nRuns by itself once pre-training has reached the token target; before that, Run All skips it. Set `LEARNS_FORCE_SFT=1` to run it early anyway."),
-code("""_done = json.load(open(f"{RUN}/last_session.json")).get("tokens", 0) if os.path.exists(f"{RUN}/last_session.json") else 0
-if _done >= TOTAL or os.environ.get("LEARNS_FORCE_SFT") == "1":
-    if not os.path.exists(f"{RUN}/sft.jsonl"):
-        L.build_sft(RUN)
-    print(json.dumps(json.load(open(f"{RUN}/sft_manifest.json")), indent=1))
-    !python learns18.py sft --run "{RUN}" --sft_steps {SFT_STEPS}
+code("""if PREP_ONLY:
+    print("PREP_ONLY: skipped (data only this session)")
 else:
-    print(f"Skipping SFT: pre-training at {_done/1e6:.1f}M of {TOTAL/1e6:.0f}M tokens. Run the notebook again next session to keep training.")"""),
+    # OPTIONAL: v0.0017 (as it ran: bf16 autocast) vs v0.0018 (hardware-chosen AMP) — same size, same batch, one GPU
+    import time, ref_v0017 as R, torch.nn.functional as F
+    def _bench(model, B, dtype, steps=4):
+        dev = next(model.parameters()).device; ids = torch.randint(0, P["vocab_size"], (B, P["chunk_len"]), device=dev)
+        opt = torch.optim.AdamW(model.parameters(), 1e-4)
+        for i in range(steps + 1):
+            if i == 1:
+                torch.cuda.synchronize() if dev.type == "cuda" else None; t0 = time.time()
+            opt.zero_grad()
+            with torch.autocast(dev.type, dtype=dtype or torch.float32, enabled=dtype is not None):
+                out = model(ids)[0]; loss = F.cross_entropy(out.float().reshape(-1, out.size(-1)), ids.reshape(-1))
+            loss.backward(); opt.step()
+        torch.cuda.synchronize() if dev.type == "cuda" else None
+        return B * P["chunk_len"] * steps / (time.time() - t0)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu"); B = json.load(open(f"{RUN}/tune.json"))["batch"]
+    old = R.LEARNSForCausalLM(R.LEARNSConfig(vocab_size=P["vocab_size"], dim=P["dim"], num_layers=P["num_layers"], inner_fp=1)).to(dev)
+    old_dt = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if dev.type == "cuda" else None
+    a = _bench(old, B, old_dt); del old
+    new = L.LEARNS(L.Config(**P)).to(dev); b = _bench(new, B, L.amp_dtype())
+    print(f"batch {B}: v0.0017 {a:,.0f} tokens/s ({old_dt}) | v0.0018 {b:,.0f} tokens/s ({L.amp_dtype()}) | {b/a:.2f}x per GPU, before DDP and compile")"""),
+md("## Cell 6 — Pre-train (all GPUs, time-budgeted, resumes automatically)"),
+code("""if PREP_ONLY:
+    print("PREP_ONLY: skipped (data only this session)")
+else:
+    TRAIN_MIN = max(1, SESSION_MINUTES - (time.time() - NB_START) / 60 - 10)   # what's left of the session, minus 10 min for the final save, eval and export
+    print(f"Training for {TRAIN_MIN:.0f} minutes this session")
+    !torchrun --standalone --nproc_per_node={N_PROC} learns18.py train --run "{RUN}" --total_tokens {TOTAL} --minutes {TRAIN_MIN} --ckpt_minutes 20"""),
+code("""if PREP_ONLY:
+    print("PREP_ONLY: skipped (data only this session)")
+else:
+    import csv
+    rows = list(csv.DictReader(open(f"{RUN}/train_log.csv")))
+    try:
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(1, 2, figsize=(12, 3.5))
+        ax[0].plot([int(r["tokens"]) / 1e6 for r in rows], [float(r["loss"]) for r in rows]); ax[0].set_xlabel("M tokens"); ax[0].set_ylabel("train loss")
+        v = [(int(r["tokens"]) / 1e6, float(r["val_bpb"])) for r in rows if r["val_bpb"]]
+        if v: ax[1].plot(*zip(*v), "o-"); ax[1].set_xlabel("M tokens"); ax[1].set_ylabel("CNSW val bits/byte")
+        plt.show()
+    except ImportError:
+        pass
+    print(open(f"{RUN}/last_session.json").read())"""),
+md("## Cell 7 — Clean chat SFT (human-written, licensed, with provenance manifest)\nRuns by itself once pre-training has reached the token target; before that, Run All skips it. Set `LEARNS_FORCE_SFT=1` to run it early anyway."),
+code("""if PREP_ONLY:
+    print("PREP_ONLY: skipped (data only this session)")
+else:
+    _done = json.load(open(f"{RUN}/last_session.json")).get("tokens", 0) if os.path.exists(f"{RUN}/last_session.json") else 0
+    if _done >= TOTAL or os.environ.get("LEARNS_FORCE_SFT") == "1":
+        if not os.path.exists(f"{RUN}/sft.jsonl"):
+            L.build_sft(RUN)
+        print(json.dumps(json.load(open(f"{RUN}/sft_manifest.json")), indent=1))
+        !python learns18.py sft --run "{RUN}" --sft_steps {SFT_STEPS}
+    else:
+        print(f"Skipping SFT: pre-training at {_done/1e6:.1f}M of {TOTAL/1e6:.0f}M tokens. Run the notebook again next session to keep training.")"""),
 md("## Cell 8 — Chat (state carried across turns, suffix window included)"),
-code("""dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-which = "sft_ckpt" if os.path.exists(f"{RUN}/sft_ckpt/model.safetensors") else "ckpt"
-model, cfg = L.load_model(RUN, dev, which); tok = L.load_tokenizer(f"{RUN}/tokenizer.json")
-print(f"Loaded {which}: {L.n_params(model)/1e6:.1f}M params")
-state = None
-for q in ["Hello!", "What is logic?", "Why is the sky blue?"]:
-    reply, state = L.chat(model, tok, q, state, temperature=0.7, max_tokens=120)
-    print(f"User: {q}\\nLEARNS: {reply}\\n")"""),
+code("""if PREP_ONLY:
+    print("PREP_ONLY: skipped (data only this session)")
+else:
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    which = "sft_ckpt" if os.path.exists(f"{RUN}/sft_ckpt/model.safetensors") else "ckpt"
+    model, cfg = L.load_model(RUN, dev, which); tok = L.load_tokenizer(f"{RUN}/tokenizer.json")
+    print(f"Loaded {which}: {L.n_params(model)/1e6:.1f}M params")
+    state = None
+    for q in ["Hello!", "What is logic?", "Why is the sky blue?"]:
+        reply, state = L.chat(model, tok, q, state, temperature=0.7, max_tokens=120)
+        print(f"User: {q}\\nLEARNS: {reply}\\n")"""),
 md("## Cell 9 — Export (weights, tokenizer, config, logs, SFT manifest)"),
-code("""keep = ["ckpt", "sft_ckpt", "tokenizer.json", "preset.json", "tune.json", "train_log.csv", "last_session.json", "sft_manifest.json"]
-exp = os.path.join(os.path.dirname(RUN), "learns18_export"); shutil.rmtree(exp, ignore_errors=True); os.makedirs(exp)
-for k in keep:
-    s = os.path.join(RUN, k)
-    if os.path.isdir(s): shutil.copytree(s, os.path.join(exp, k))
-    elif os.path.exists(s): shutil.copy(s, exp)
-print("Exported ->", shutil.make_archive(exp, "zip", exp))"""),
+code("""if PREP_ONLY:
+    print("PREP_ONLY: skipped (data only this session)")
+else:
+    keep = ["ckpt", "sft_ckpt", "tokenizer.json", "preset.json", "tune.json", "train_log.csv", "last_session.json", "sft_manifest.json"]
+    exp = os.path.join(os.path.dirname(RUN), "learns18_export"); shutil.rmtree(exp, ignore_errors=True); os.makedirs(exp)
+    for k in keep:
+        s = os.path.join(RUN, k)
+        if os.path.isdir(s): shutil.copytree(s, os.path.join(exp, k))
+        elif os.path.exists(s): shutil.copy(s, exp)
+    print("Exported ->", shutil.make_archive(exp, "zip", exp))"""),
 ]
 nb = nbf.v4.new_notebook(); nb["cells"] = cells
 nb["metadata"] = {"kernelspec": {"name": "python3", "display_name": "Python 3"}, "language_info": {"name": "python"}, "accelerator": "GPU"}

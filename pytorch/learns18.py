@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.6"
+VERSION = "0.0018.7"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -389,7 +389,7 @@ def lossless_check(tok):
 def _append(path, ids):
     np.asarray(ids, dtype=np.uint16).tofile(open(path, "ab"))
 
-def prep(run, corpus_dir, budget, vocab_size, log=print):
+def prep(run, corpus_dir, budget, vocab_size, log=print, deadline=None):
     """Tokenizer (trained once, then reused) + pre-tokenized uint16 files. Resumable and extendable: each web
     source remembers how many documents it has consumed, so a bigger budget later just continues the stream."""
     os.makedirs(run, exist_ok=True)
@@ -442,8 +442,14 @@ def prep(run, corpus_dir, budget, vocab_size, log=print):
                 log(f"  {src}: {have/1e6:.1f}M / {target/1e6:.0f}M tokens ({have/max(1e-9, time.time()-t0)/1e6:.2f}M tok/s)")
                 if have >= target:
                     break
+                if deadline and time.time() > deadline:     # v0.0018.7: stop cleanly before the session limit
+                    break
         if batch and have < target:
             flush()
+        if deadline and time.time() > deadline and have < target:
+            log(f"[prep] session time is up: {src} at {have/1e6:.0f}M of {target/1e6:.0f}M tokens. Progress is saved; "
+                "run another session with LEARNS_DATA_FROM=auto (this version's output added as input) to continue.")
+            break
     sizes = {s: os.path.getsize(os.path.join(data, f"{s}.bin")) // 2 for s in ("cnsw", "cnsw4", "wiki", "fwe", "nature", "code") if os.path.exists(os.path.join(data, f"{s}.bin"))}
     log("token files:", {k: f"{v/1e6:.1f}M" for k, v in sizes.items()})
     return sizes
