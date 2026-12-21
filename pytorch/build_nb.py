@@ -20,7 +20,7 @@ cells = [md("""# LEARNS v0.0018.12 — Colab / Kaggle, balanced ternary all the 
 - **Run All every session.** Finished steps (tokenizer, data, autotune) are skipped automatically, SFT waits until pre-training reaches its target, and Chat uses whichever checkpoint is newest.
 - Every session trains for `SESSION_MINUTES`, saves, and stops. Run it again to continue. The learning-rate schedule spans `TOTAL_TOKENS` across all sessions."""),
 md("## Cell 1 — Environment, hardware, run folder"),
-code("""import os, sys, json, glob, shutil, subprocess
+code("""import os, sys, json, glob, shutil, subprocess, hashlib
 # ==== SETTINGS: edit here (Kaggle and Colab have no place to set environment variables) ====
 SETTINGS = {
     "LEARNS_PRESET": "",      # "" = pick by hardware, or a tier: "10m", "30m", "100m", "250m", "500m"
@@ -69,9 +69,12 @@ if IN_KAGGLE:
     # v0.0018.11: search the whole input tree. Kaggle now mounts a notebook's output deeper than /kaggle/input/<name>/
     # (e.g. /kaggle/input/notebooks/<owner>/<name>/), and the old one-level glob found nothing.
     prev = sorted(glob.glob("/kaggle/input/**/learns18_run/ckpt/model.safetensors", recursive=True), key=os.path.getmtime)
-    if prev and not DATA_FROM and not os.path.exists(f"{RUN}/ckpt/model.safetensors"):
-        shutil.copytree(os.path.dirname(os.path.dirname(prev[-1])), RUN, dirs_exist_ok=True)
-        print("Resuming from a previous Kaggle version:", os.path.dirname(os.path.dirname(prev[-1])))
+    # v0.0018.13: resume whenever a previous session's checkpoint is attached, also in notebooks that reuse a prep
+    # (before, LEARNS_DATA_FROM switched resuming off and the next session would have started a fresh model).
+    if prev and not os.path.exists(f"{RUN}/ckpt/model.safetensors"):
+        _src = os.path.dirname(os.path.dirname(prev[-1]))
+        shutil.copytree(_src, RUN, dirs_exist_ok=True, ignore=shutil.ignore_patterns("data"))
+        print("Resuming from a previous Kaggle version:", _src)
 elif IN_COLAB:
     from google.colab import drive
     drive.mount("/content/drive")
@@ -79,19 +82,24 @@ elif IN_COLAB:
 else:
     RUN = os.path.abspath(os.environ.get("LEARNS_RUN", "learns18_run"))
 os.makedirs(RUN, exist_ok=True)
-if DATA_FROM and not os.path.exists(f"{RUN}/tokenizer.json"):
+if DATA_FROM and not os.path.exists(f"{RUN}/data/progress.json"):
     src = DATA_FROM
     if src == "auto":
-        found = sorted(glob.glob("/kaggle/input/**/learns18_run/tokenizer.json", recursive=True), key=os.path.getmtime)
-        src = os.path.dirname(found[-1]) if found else ""
-    if src and os.path.exists(f"{src}/tokenizer.json"):
+        # v0.0018.13: look for a finished prep (data/progress.json), not just a tokenizer: a training session's
+        # output also holds tokenizer.json but no token files, and it's newer than the prep.
+        found = sorted(glob.glob("/kaggle/input/**/learns18_run/data/progress.json", recursive=True), key=os.path.getmtime)
+        src = os.path.dirname(os.path.dirname(found[-1])) if found else ""
+    if src and os.path.exists(f"{src}/tokenizer.json") and os.path.exists(f"{src}/data/progress.json"):
+        _h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+        if os.path.exists(f"{RUN}/tokenizer.json") and _h(f"{RUN}/tokenizer.json") != _h(f"{src}/tokenizer.json"):
+            raise SystemExit(f"The checkpoint's tokenizer and the prep's tokenizer ({src}) differ; they must be the same.")
         shutil.copy(f"{src}/tokenizer.json", RUN)
         shutil.copytree(f"{src}/data", f"{RUN}/data", dirs_exist_ok=True)
-        print("Reusing tokenizer and data (no checkpoint) from:", src)
+        print("Reusing tokenizer and data from:", src)
     else:
         # v0.0018.11: stop instead of quietly re-prepping (that cost GPU time and, without a token, drops the code data).
         seen = sorted(p for p in glob.glob("/kaggle/input/**", recursive=True) if p.count("/") <= 7)[:40]
-        raise SystemExit("LEARNS_DATA_FROM is set but no prepared run (learns18_run/tokenizer.json) was found. "
+        raise SystemExit("LEARNS_DATA_FROM is set but no finished prep (learns18_run/data/progress.json) was found. "
                          "Add the prep version's output as an input, or clear LEARNS_DATA_FROM to prep here.\\n"
                          "What /kaggle/input holds:\\n  " + "\\n  ".join(seen))
 # v0.0018.12: keep torch.compile's cache in the run folder, so it's saved with the session's output and the next

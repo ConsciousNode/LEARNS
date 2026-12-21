@@ -58,6 +58,8 @@ Fixes:
 - The process group gets a 2-hour timeout, since rank 0 evaluates and saves checkpoints alone while the other ranks wait.
 - New test: `test_eval_runs_eager`.
 
+- The notebook now resumes from an attached checkpoint even when it also reuses a prep. Before, `LEARNS_DATA_FROM` turned resuming off, so session 2 would have quietly started a fresh model. It also looks for a finished prep (`data/progress.json`) rather than any `tokenizer.json`, since a training session's output has a tokenizer but no token files, and it stops if the checkpoint's tokenizer and the prep's differ. Dry-run tested against fake Kaggle inputs (resume + prep, tokenizer mismatch, prep missing).
+
 The step-360 checkpoint is what the next session resumes from; steps 361–450 were lost (~5.9M tokens, about 10 minutes).
 
 ## v0.0018.12 (2026-12-21): first 2×T4 session — compile measured, then rank 0 ran out of memory
