@@ -1,7 +1,7 @@
 import nbformat as nbf, json
 mod = open("learns18.py").read(); ref = open("ref_v0017.py").read(); corpus = open("cnsw_cell.py").read()
 md = lambda s: nbf.v4.new_markdown_cell(s); code = lambda s: nbf.v4.new_code_cell(s)
-cells = [md("""# LEARNS v0.0018.11 — Colab / Kaggle, balanced ternary all the way down
+cells = [md("""# LEARNS v0.0018.12 — Colab / Kaggle, balanced ternary all the way down
 **ConsciousNode SoftWorks · MIT.** Same LEARNS cell as v0.0017 (proven identical to float64 precision), rebuilt to use the hardware properly, plus a clean SFT set.
 
 **What's new**
@@ -94,6 +94,10 @@ if DATA_FROM and not os.path.exists(f"{RUN}/tokenizer.json"):
         raise SystemExit("LEARNS_DATA_FROM is set but no prepared run (learns18_run/tokenizer.json) was found. "
                          "Add the prep version's output as an input, or clear LEARNS_DATA_FROM to prep here.\\n"
                          "What /kaggle/input holds:\\n  " + "\\n  ".join(seen))
+# v0.0018.12: keep torch.compile's cache in the run folder, so it's saved with the session's output and the next
+# session (and both training processes) reuse the compiled recurrence instead of compiling it again (~30 min on T4).
+os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(RUN, "inductor_cache")
+os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"; os.environ["TORCHINDUCTOR_AUTOGRAD_CACHE"] = "1"
 print("Run folder:", RUN)"""),
 md("## Cell 2 — The complete CNSW corpus (fetched from the LEARNS repo at a pinned commit, hash-checked)"),
 code('# The CNSW corpus (Vols 1-4 + Paper 129) is ~1.2 MB, which is over Kaggle\'s 1 MB notebook limit, so it\'s fetched\n# from the LEARNS repo at a pinned commit and checked against its SHA-256 before running (v0.0018.8).\nimport hashlib, urllib.request\n_url = "https://raw.githubusercontent.com/ConsciousNode/LEARNS/a9a9025697d949fb14d17db7a6e26fb8db66e746/pytorch/cnsw_cell.py"\n_src = urllib.request.urlopen(_url, timeout=120).read()\nassert hashlib.sha256(_src).hexdigest() == "b423be1dadb468f1a7fab5cfc6fba89dba8c3b3ad683724a162fc06acb2910e1", "corpus file doesn\'t match the pinned hash"\nexec(compile(_src.decode("utf-8"), "cnsw_cell.py", "exec"))'),
@@ -118,18 +122,24 @@ print("Hardware:", HW)
 print(f"Tier {PRESET}: {P} | AMP: {L.amp_dtype()} | processes: {N_PROC} | training target {TOTAL/1e6:.0f}M tokens")
 m = L.LEARNS(L.Config(**P)); print(f"Model: {L.n_params(m)/1e6:.2f}M parameters"); del m"""),
 md("## Cell 4 — Tokenizer + pre-tokenized data (resumable; skipped when already done)\nWikipedia (CC BY-SA) and FineWeb-Edu (ODC-BY) are streamed once and stored as uint16 token files in the run folder."),
-code("""L.prep(RUN, "cnsw_corpus", P["prep_tokens"], P["vocab_size"], deadline=NB_START + (SESSION_MINUTES - 15) * 60)"""),
+code("""if DATA_FROM and os.path.exists(f"{RUN}/data/progress.json"):
+    # v0.0018.12: a reused prep is used exactly as it was made. Topping it up here cost ~20 min of GPU session
+    # (and, without an HF token, re-split the code share into Wikipedia and FineWeb-Edu).
+    print("Reusing the prepared data as-is:", {f: f"{os.path.getsize(os.path.join(RUN, 'data', f)) / 2e6:.1f}M tokens" for f in sorted(os.listdir(f"{RUN}/data")) if f.endswith(".bin")})
+else:
+    L.prep(RUN, "cnsw_corpus", P["prep_tokens"], P["vocab_size"], deadline=NB_START + (SESSION_MINUTES - 15) * 60)"""),
 md("## Cell 5 — Autotune: batch size and torch.compile, by measured tokens/s\nOptional second cell: v0.0017 vs v0.0018 on this exact hardware."),
 code("""if PREP_ONLY:
     print("PREP_ONLY: skipped (data only this session)")
 else:
     if not os.path.exists(f"{RUN}/tune.json") or json.load(open(f"{RUN}/tune.json")).get("hw", {}).get("gpu") != HW.get("gpu"):
-        L.autotune(RUN, P)
+        json.dump(P, open(f"{RUN}/preset.json", "w"))
+        !python learns18.py autotune --run "{RUN}"
     else:
         print("Using saved tune:", json.load(open(f"{RUN}/tune.json")))"""),
 code("%%writefile ref_v0017.py\n" + ref),
-code("""if PREP_ONLY:
-    print("PREP_ONLY: skipped (data only this session)")
+code("""if PREP_ONLY or os.environ.get("LEARNS_BENCH_V0017") != "1":
+    print("v0.0017 comparison: skipped (set LEARNS_BENCH_V0017=1 to run it; it measured 1.21x per GPU on 2xT4)")
 else:
     # OPTIONAL: v0.0017 (as it ran: bf16 autocast) vs v0.0018 (hardware-chosen AMP) — same size, same batch, one GPU
     import time, ref_v0017 as R, torch.nn.functional as F
@@ -150,7 +160,8 @@ else:
     old_dt = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if dev.type == "cuda" else None
     a = _bench(old, B, old_dt); del old
     new = L.LEARNS(L.Config(**P)).to(dev); b = _bench(new, B, L.amp_dtype())
-    print(f"batch {B}: v0.0017 {a:,.0f} tokens/s ({old_dt}) | v0.0018 {b:,.0f} tokens/s ({L.amp_dtype()}) | {b/a:.2f}x per GPU, before DDP and compile")"""),
+    print(f"batch {B}: v0.0017 {a:,.0f} tokens/s ({old_dt}) | v0.0018 {b:,.0f} tokens/s ({L.amp_dtype()}) | {b/a:.2f}x per GPU, before DDP and compile")
+    del new; import gc; gc.collect(); torch.cuda.empty_cache()"""),
 md("## Cell 6 — Pre-train (all GPUs, time-budgeted, resumes automatically)"),
 code("""if PREP_ONLY:
     print("PREP_ONLY: skipped (data only this session)")
@@ -201,7 +212,7 @@ md("## Cell 9 — Export (weights, tokenizer, config, logs, SFT manifest)"),
 code("""if PREP_ONLY:
     print("PREP_ONLY: skipped (data only this session)")
 else:
-    keep = ["ckpt", "sft_ckpt", "tokenizer.json", "preset.json", "tune.json", "train_log.csv", "last_session.json", "sft_manifest.json"]
+    keep = ["ckpt", "sft_ckpt", "tokenizer.json", "preset.json", "tune.json", "inductor_cache", "train_log.csv", "last_session.json", "sft_manifest.json"]
     exp = os.path.join(os.path.dirname(RUN), "learns18_export"); shutil.rmtree(exp, ignore_errors=True); os.makedirs(exp)
     for k in keep:
         s = os.path.join(RUN, k)

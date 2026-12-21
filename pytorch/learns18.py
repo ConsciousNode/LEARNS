@@ -25,7 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-VERSION = "0.0018.11"
+VERSION = "0.0018.12"
 SPECIALS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|user|>", "<|assistant|>", "<|end|>"]
 SFX_WIN = 16
 RET = 1.0 / (1.0 + math.exp(-2.2))
@@ -876,7 +876,7 @@ def chat(model, tok, prompt, state=None, temperature=0.7, top_k=40, top_p=0.9, r
 # ----------------------------------------------------------------------------------------------- CLI
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["train", "sft"])
+    ap.add_argument("cmd", choices=["train", "sft", "autotune"])
     ap.add_argument("--run", required=True)
     ap.add_argument("--total_tokens", type=int, default=0)
     ap.add_argument("--minutes", type=float, default=60)
@@ -887,4 +887,9 @@ if __name__ == "__main__":
     ap.add_argument("--eval_every", type=int, default=500)
     ap.add_argument("--sft_steps", type=int, default=0)
     a = ap.parse_args()
-    train(a) if a.cmd == "train" else sft(a)
+    if a.cmd == "autotune":
+        # v0.0018.12: autotune runs in its own process, so its models and compiled graphs give the GPU memory back
+        # before torchrun starts (in v0.0018.11 the notebook kept ~14 GB of GPU 0 and rank 0 ran out of memory).
+        autotune(a.run, json.load(open(os.path.join(a.run, "preset.json"))))
+    else:
+        train(a) if a.cmd == "train" else sft(a)

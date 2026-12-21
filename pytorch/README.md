@@ -32,6 +32,14 @@ Colab and Kaggle hardware, from one self-contained notebook (the full CNSW corpu
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## v0.0018.12 (2026-12-21): first 2×T4 session — compile measured, then rank 0 ran out of memory
+
+- **Measured on Kaggle 2×T4 (100m, batch 64 per GPU):** eager 1,518 tokens/s per GPU; with `torch.compile` 5,336 tokens/s per GPU (3.5×). Compiling the recurrence took ~38 min on a T4.
+- **The failure:** autotune (and the optional v0.0017 comparison) ran inside the notebook's own process and kept ~14 GB of GPU 0 after finishing, so when `torchrun` started, rank 0 ran out of memory building the model. No training happened that session.
+- **Fixed:** autotune now runs as its own process (`python learns18.py autotune`) and hands all GPU memory back when it ends; the v0.0017 comparison is opt-in (`LEARNS_BENCH_V0017=1`) and frees its memory.
+- **Compile once, not every session:** `torch.compile`'s cache now lives in the run folder (`inductor_cache/`), so the training processes reuse what autotune compiled, and the next session reuses it from the saved output.
+- **A reused prep is used as-is:** the training notebook no longer tops up the data (that cost ~20 min and, with no HF token in the training notebook, re-split the code share into Wikipedia and FineWeb-Edu).
+
 ## v0.0018.11 (2026-12-21): the training notebook couldn't find the prep
 
 - The first 100m training session on Kaggle (2×T4) said "no prepared run was found" and started preparing its own data, on GPU time and without The Stack (that session has no token). Kaggle now mounts a notebook's output deeper than `/kaggle/input/<name>/`, and the notebook only looked one level down. Stopped after ~3 minutes.
