@@ -738,6 +738,8 @@ def train(args):
     if rank == 0:
         tb = eval_bpb(model, tok, ev["test"], dev, dt)
         log(f"[done] {tokens/1e6:.1f}M / {total/1e6:.0f}M tokens | held-out TEST BPB (Paper 129): {tb:.4f}")
+        if tokens >= total:
+            log("It is finished.")   # studio tradition (John 19:30), printed only when the full token target is reached
         json.dump({"step": step, "tokens": tokens, "test_bpb": tb, "time": time.strftime("%Y-%m-%d %H:%M")},
                   open(os.path.join(run, "last_session.json"), "w"))
     if ddp:
