@@ -49,6 +49,16 @@ On Hugging Face each tier is `ConsciousNode/LEARNS-<Name>` (e.g. `LEARNS-Plank`)
 - **SFT data:** UltraChat 200k is generated with OpenAI models, which conflicts with the studio's rule against training on
   outputs whose terms forbid it.
 
+## Plank (100m) training log
+
+| Session | Steps | Tokens seen | Val BPB (CNSW val slice) | Test BPB (Paper 129) | Notes |
+|---|---|---|---|---|---|
+| 1 (v0.0018.12) | 1–450 | 29.5M | — | — | NCCL timeout at the first validation (step 500); checkpoint at step 360 kept |
+| 2 (v0.0018.13) | — | — | — | — | stopped by hand after 30+ min copying the compile cache (fixed in v0.0018.14) |
+| 3 (v0.0018.14) | 361–6,160 | 403.7M | 2.248 (step 500) → 1.884 (2,000) → 1.771 (3,000) → 1.709 (4,000) → 1.660 (5,000) → **1.620** (6,000) | **2.132** | resumed exactly (steps 400 and 450 matched session 1 to 4 decimals); no loss spikes; ~10.3k tok/s on 2×T4 |
+
+Test BPB is the whole of Paper 129, which the model never trains on and which is newer, denser material than the validation slice, so it runs higher than val. Learning rate is still at its 4e-4 plateau; the cosine decay comes later in the 2B-token run. Pre-training only, no SFT yet, so the end-of-session chat samples are not meaningful as chat: one is fluent but off-topic English, two are mixed-script noise (the chat-format tokens have never been trained).
+
 ## v0.0018.14 (2026-12-21): session 2 stalled copying the compile cache
 
 Plank session 2 sat in Cell 1 for 30+ minutes and was stopped by hand. A CPU-only diagnostic notebook (`ready/diag_inputs_cpu.ipynb`, no GPU quota) timed the attached inputs: big files read at 125–195 MB/s (the 1.2 GB checkpoint in under 10 s, the 3.8 GB prep in about 20 s), but session 1's `inductor_cache` holds ~8,000 small files in 823 folders, and over Kaggle's network mount just *listing* it took ~45–53 s. Copying it file by file was the stall. That cache never helped anyway (the training ranks recompiled regardless, an open issue since v0.0018.12).
